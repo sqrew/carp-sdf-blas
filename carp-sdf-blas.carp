@@ -1,0 +1,6 @@
+;; =============================================================================
+;; carp-sdf-blas / carp-sdf-blas.carp
+;; Top-Down Lipschitz SDF -> `BLAS` (`TreeBlas64` & `PyramidBlas64`) Baker & Brushes
+;; =============================================================================
+
+(load "sdf_baker.carp")

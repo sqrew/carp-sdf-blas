@@ -1,0 +1,380 @@
+;; =============================================================================
+;; carp-sdf-blas / sdf_baker.carp
+;; Top-Down Lipschitz-Pruned SDF -> `BLAS` Baker & Live CSG Sphere Brushes
+;;
+;; Bridges `../carp-csg/csg.carp` (`MatSDF`) into:
+;;   1. `TreeBlas64`    (`4^3 .. 4096^3` narrow-band `(mat_u8 | sdf_u8 << 8)` + `FOLD_BIT`)
+;;   2. `PyramidBlas64` (`FvmMatter` volume-fraction `0..65535` + `FOLD_BIT` interiors!)
+;; =============================================================================
+
+(load "../carp-csg/csg.carp")
+(load "../carp-fvm/carp-fvm.carp")
+(relative-include "sdf_bits.h")
+
+(use Double)
+
+(deftemplate csdf-pack-ms (Fn [Int Double] Uint32)
+  "uint32_t $NAME(int m, double d)" "$DECL { return csdf_pack_mat_sdf(m, d); }")
+
+(deftemplate csdf-pack-deep (Fn [Int] Uint32)
+  "uint32_t $NAME(int m)" "$DECL { return csdf_pack_deep_solid(m); }")
+
+(deftemplate csdf-unpack-mat (Fn [Uint32] Int)
+  "int $NAME(uint32_t p)" "$DECL { return csdf_unpack_mat(p); }")
+
+(deftemplate csdf-unpack-q8 (Fn [Uint32] Int)
+  "int $NAME(uint32_t p)" "$DECL { return csdf_unpack_q8(p); }")
+
+(deftemplate csdf-decode-q8 (Fn [Int] Double)
+  "double $NAME(int q)" "$DECL { return csdf_decode_u8(q); }")
+
+(deftemplate csdf-fill-q16 (Fn [Double] Int)
+  "int $NAME(double d)" "$DECL { return csdf_to_fill_q16(d); }")
+
+(deftype SdfBakeStats [
+  sdf-evals      Int
+  pruned-air     Int
+  folded-solid   Int
+  surface-bricks Int
+])
+
+(defmodule SdfCodec
+  (defn pack [mat-id sdf-vox] (csdf-pack-ms mat-id sdf-vox))
+  (defn pack-deep-solid [mat-id] (csdf-pack-deep mat-id))
+  (defn mat [packed] (csdf-unpack-mat packed))
+  (defn sdf-q8 [packed] (csdf-unpack-q8 packed))
+  (defn sdf-vox [packed] (csdf-decode-q8 (csdf-unpack-q8 packed)))
+  (defn inside? [packed] (<= (csdf-unpack-q8 packed) 128))
+  (defn fill-q16 [sdf-vox] (csdf-fill-q16 sdf-vox))
+)
+
+(defmodule SdfBaker
+  (defn- u32-z [] (Uint32.from-long 0l))
+  (defn- u32-f [] (Uint32.from-long 4294967295l))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Top-Down Lipschitz-Pruned Recursive Baker into `TreeBlas64` (`4^3..4096^3`!)
+  ;;    Writes `(out_lo, out_hi, out_ptr)` into `out-hdr[0..2]`.
+  ;; ---------------------------------------------------------------------------
+  (defn- bake-tree-rec! [node-pool leaf-pool sdf-fn scale x0 y0 z0 half-ext vsize safety stats out-hdr]
+    (let [sub-w   (Int.bit-shift-left 1 (* scale 2))
+          node-w  (* sub-w 4)
+          h-world (* 0.5 (* (Double.from-int node-w) vsize))
+          cx      (+ (- 0.0 half-ext) (* (+ (Double.from-int x0) (* 0.5 (Double.from-int node-w))) vsize))
+          cy      (+ (- 0.0 half-ext) (* (+ (Double.from-int y0) (* 0.5 (Double.from-int node-w))) vsize))
+          cz      (+ (- 0.0 half-ext) (* (+ (Double.from-int z0) (* 0.5 (Double.from-int node-w))) vsize))
+          ms      (~sdf-fn cx cy cz)
+          d       @(MatSDF.d &ms)
+          m-raw   (Int.clamp 1 255 (Float.round @(MatSDF.mat &ms)))
+          r-diag  (* (* h-world 1.7320508075688772) safety)
+          apron-w (* 0.52 vsize)
+          r-cut   (+ r-diag (* 1.25 vsize))
+          z       (u32-z)
+          ff      (u32-f)]
+      (do
+        (SdfBakeStats.set-sdf-evals! stats (+ @(SdfBakeStats.sdf-evals stats) 1))
+        (if (> d (+ r-diag apron-w))
+          ;; Outside air -> prune entire `4^(scale+1)` block in O(1) (`0` pool slots)!
+          (do
+            (SdfBakeStats.set-pruned-air! stats (+ @(SdfBakeStats.pruned-air stats) 1))
+            (Array.aset! out-hdr 0 z)
+            (Array.aset! out-hdr 1 z)
+            (Array.aset! out-hdr 2 z))
+          (if (< d (- 0.0 r-cut))
+            ;; Deep solid interior -> fold entire `4^(scale+1)` block into 1 `FOLD_BIT` pointer (`0` pool slots)!
+            (do
+              (SdfBakeStats.set-folded-solid! stats (+ @(SdfBakeStats.folded-solid stats) 1))
+              (Array.aset! out-hdr 0 ff)
+              (Array.aset! out-hdr 1 ff)
+              (Array.aset! out-hdr 2 (cblas-make-fold (csdf-pack-deep m-raw))))
+            (if (= scale 0)
+              ;; Surface-skin `4x4x4` leaf brick!
+              (let [tmp-vals (Array.replicate 64 &z)
+                    lo       z
+                    hi       z
+                    cnt      0
+                    first-p  z
+                    unif?    true
+                    inv-vs   (/ 1.0 vsize)]
+                (do
+                  (SdfBakeStats.set-surface-bricks! stats (+ @(SdfBakeStats.surface-bricks stats) 1))
+                  (for [lz 0 4]
+                    (for [ly 0 4]
+                      (for [lx 0 4]
+                        (let [px    (+ (- 0.0 half-ext) (* (+ (Double.from-int (+ x0 lx)) 0.5) vsize))
+                              py    (+ (- 0.0 half-ext) (* (+ (Double.from-int (+ y0 ly)) 0.5) vsize))
+                              pz    (+ (- 0.0 half-ext) (* (+ (Double.from-int (+ z0 lz)) 0.5) vsize))
+                              lms   (~sdf-fn px py pz)
+                              d-vox (* @(MatSDF.d &lms) inv-vs)]
+                          (do
+                            (SdfBakeStats.set-sdf-evals! stats (+ @(SdfBakeStats.sdf-evals stats) 1))
+                            (if (<= d-vox 0.48)
+                              (let [bit (cblas-child-bit lx ly lz)
+                                    mi  (Int.clamp 1 255 (Float.round @(MatSDF.mat &lms)))
+                                    pk  (csdf-pack-ms mi d-vox)]
+                                (do
+                                  (Array.aset! &tmp-vals bit pk)
+                                  (set! lo (cblas-set-lo lo bit))
+                                  (set! hi (cblas-set-hi hi bit))
+                                  (if (= cnt 0)
+                                    (set! first-p pk)
+                                    (when (not (Uint32.= pk first-p))
+                                      (set! unif? false)))
+                                  (set! cnt (+ cnt 1))))
+                              (set! unif? false)))))))
+                  (if (= cnt 0)
+                    (do
+                      (Array.aset! out-hdr 0 z)
+                      (Array.aset! out-hdr 1 z)
+                      (Array.aset! out-hdr 2 z))
+                    (if (and (= cnt 64) unif?)
+                      (do
+                        (SdfBakeStats.set-folded-solid! stats (+ @(SdfBakeStats.folded-solid stats) 1))
+                        (Array.aset! out-hdr 0 ff)
+                        (Array.aset! out-hdr 1 ff)
+                        (Array.aset! out-hdr 2 (cblas-make-fold first-p)))
+                      (let [lbase (SlabPool.alloc! leaf-pool cnt)
+                            rnk   0]
+                        (do
+                          (for [b 0 64]
+                            (when (cblas-bit? lo hi b)
+                              (do
+                                (SlabPool.write-word! leaf-pool (+ lbase rnk) 0 @(Array.unsafe-nth &tmp-vals b))
+                                (set! rnk (+ rnk 1)))))
+                          (Array.aset! out-hdr 0 lo)
+                          (Array.aset! out-hdr 1 hi)
+                          (Array.aset! out-hdr 2 (cblas-make-leaf (cslab-i2u lbase)))))))))
+
+              ;; Internal `scale > 0` branch: evaluate 64 children recursively & fold if uniform!
+              (let [child-lo  (Array.replicate 64 &z)
+                    child-hi  (Array.replicate 64 &z)
+                    child-ptr (Array.replicate 64 &z)
+                    sub-h     (Array.replicate 3 &z)
+                    lo        z
+                    hi        z
+                    cnt       0
+                    first-p   z
+                    all-fold? true]
+                (do
+                  (for [lz 0 4]
+                    (for [ly 0 4]
+                      (for [lx 0 4]
+                        (let [bit (cblas-child-bit lx ly lz)]
+                          (do
+                            (bake-tree-rec! node-pool leaf-pool sdf-fn (- scale 1)
+                                            (+ x0 (* lx sub-w)) (+ y0 (* ly sub-w)) (+ z0 (* lz sub-w))
+                                            half-ext vsize safety stats &sub-h)
+                            (let [clo  @(Array.unsafe-nth &sub-h 0)
+                                  chi  @(Array.unsafe-nth &sub-h 1)
+                                  cptr @(Array.unsafe-nth &sub-h 2)]
+                              (if (and (Uint32.= clo z) (Uint32.= chi z))
+                                (set! all-fold? false)
+                                (do
+                                  (Array.aset! &child-lo  bit clo)
+                                  (Array.aset! &child-hi  bit chi)
+                                  (Array.aset! &child-ptr bit cptr)
+                                  (set! lo (cblas-set-lo lo bit))
+                                  (set! hi (cblas-set-hi hi bit))
+                                  (when (not (and (Uint32.= clo ff) (and (Uint32.= chi ff) (cblas-fold? cptr))))
+                                    (set! all-fold? false))
+                                  (if (= cnt 0)
+                                    (set! first-p cptr)
+                                    (when (not (Uint32.= cptr first-p))
+                                      (set! all-fold? false)))
+                                  (set! cnt (+ cnt 1))))))))))
+                  (if (= cnt 0)
+                    (do
+                      (Array.aset! out-hdr 0 z)
+                      (Array.aset! out-hdr 1 z)
+                      (Array.aset! out-hdr 2 z))
+                    (if (and (= cnt 64) all-fold?)
+                      (do
+                        (SdfBakeStats.set-folded-solid! stats (+ @(SdfBakeStats.folded-solid stats) 1))
+                        (Array.aset! out-hdr 0 ff)
+                        (Array.aset! out-hdr 1 ff)
+                        (Array.aset! out-hdr 2 first-p))
+                      (let [nbase (SlabPool.alloc! node-pool cnt)
+                            rnk   0]
+                        (do
+                          (for [b 0 64]
+                            (when (cblas-bit? lo hi b)
+                              (let [slot (+ nbase rnk)]
+                                (do
+                                  (SlabPool.write-word! node-pool slot 0 @(Array.unsafe-nth &child-lo b))
+                                  (SlabPool.write-word! node-pool slot 1 @(Array.unsafe-nth &child-hi b))
+                                  (SlabPool.write-word! node-pool slot 2 @(Array.unsafe-nth &child-ptr b))
+                                  (set! rnk (+ rnk 1))))))
+                          (Array.aset! out-hdr 0 lo)
+                          (Array.aset! out-hdr 1 hi)
+                          (Array.aset! out-hdr 2 (cslab-i2u nbase))))))))))))))
+
+  ;; Bake any analytic CSG `sdf-fn` (`(Fn [Double Double Double] MatSDF)`) into `tree` (`TreeBlas64`)
+  (defn bake-tree! [tree node-pool leaf-pool sdf-fn voxel-size lipschitz-safety]
+    (let [vs     (if (> voxel-size 0.000000001) voxel-size 0.01)
+          saf    (if (> lipschitz-safety 1.0) lipschitz-safety 1.05)
+          dep    @(TreeBlas64.depth tree)
+          dm     @(TreeBlas64.dim tree)
+          hext   (* 0.5 (* (Double.from-int dm) vs))
+          hdr    (Array.replicate 3 &(u32-z))
+          stats  (SdfBakeStats.init 0 0 0 0)]
+      (do
+        (TreeBlas64.clear! tree node-pool leaf-pool)
+        (bake-tree-rec! node-pool leaf-pool sdf-fn (- dep 1) 0 0 0 hext vs saf &stats &hdr)
+        (TreeBlas64.set-root-lo!  tree @(Array.unsafe-nth &hdr 0))
+        (TreeBlas64.set-root-hi!  tree @(Array.unsafe-nth &hdr 1))
+        (TreeBlas64.set-root-ptr! tree @(Array.unsafe-nth &hdr 2))
+        stats)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Top-Down `16^3 -> 4^3` Lipschitz SDF Baker straight into `carp-fvm` `PyramidBlas64`!
+  ;;    - Prunes empty `16^3` `s1` blocks in `O(1)`
+  ;;    - Writes `FOLD_BIT` inline solid/liquid `4^3` bricks for deep interiors (`0` RingPool slots!)
+  ;;    - Smooth cut-cell `u16` volume fraction (`0..65535`) on surface-crossing bricks!
+  ;; ---------------------------------------------------------------------------
+  (defn bake-fvm-pyramid! [blas ring-pool sdf-fn voxel-size is-liquid-mat? lipschitz-safety]
+    (let [vs    (if (> voxel-size 0.000000001) voxel-size 0.01)
+          inv-v (/ 1.0 vs)
+          saf   (if (> lipschitz-safety 1.0) lipschitz-safety 1.05)
+          dm    @(PyramidBlas64.dim blas)
+          bd    @(PyramidBlas64.bdim blas)
+          s1d   @(PyramidBlas64.s1-dim blas)
+          hext  (* 0.5 (* (Double.from-int dm) vs))
+          r-s1  (* (* (* 8.0 vs) 1.7320508075688772) saf)
+          r-brk (* (* (* 2.0 vs) 1.7320508075688772) saf)
+          stats (SdfBakeStats.init 0 0 0 0)]
+      (do
+        (PyramidBlas64.clear! blas ring-pool)
+        (for [s1z 0 s1d]
+          (for [s1y 0 s1d]
+            (for [s1x 0 s1d]
+              (let [cx1 (+ (- 0.0 hext) (* (+ (Double.from-int (* s1x 16)) 8.0) vs))
+                    cy1 (+ (- 0.0 hext) (* (+ (Double.from-int (* s1y 16)) 8.0) vs))
+                    cz1 (+ (- 0.0 hext) (* (+ (Double.from-int (* s1z 16)) 8.0) vs))
+                    ms1 (~sdf-fn cx1 cy1 cz1)
+                    d1  @(MatSDF.d &ms1)]
+                (do
+                  (SdfBakeStats.set-sdf-evals! &stats (+ @(SdfBakeStats.sdf-evals &stats) 1))
+                  (if (> d1 (+ r-s1 (* 0.6 vs)))
+                    (SdfBakeStats.set-pruned-air! &stats (+ @(SdfBakeStats.pruned-air &stats) 1))
+                    (if (< d1 (- 0.0 (+ r-s1 (* 0.6 vs))))
+                      ;; Entire `16x16x16` block (`64` bricks!) is deep interior -> stamp 64 `FOLD_BIT` bricks (`0` RingPool slots!)
+                      (let [m1   (Int.clamp 1 255 (Float.round @(MatSDF.mat &ms1)))
+                            liq? (~is-liquid-mat? m1)]
+                        (do
+                          (SdfBakeStats.set-folded-solid! &stats (+ @(SdfBakeStats.folded-solid &stats) 64))
+                          (for [dz 0 4]
+                            (for [dy 0 4]
+                              (for [dx 0 4]
+                                (FvmMatter.set-folded-brick! blas ring-pool
+                                                             (+ (* s1x 4) dx) (+ (* s1y 4) dy) (+ (* s1z 4) dz)
+                                                             m1 liq?))))))
+                      ;; Mixed `16^3` block -> classify each `4x4x4` brick!
+                      (for [dz 0 4]
+                        (for [dy 0 4]
+                          (for [dx 0 4]
+                            (let [bx  (+ (* s1x 4) dx)
+                                  by  (+ (* s1y 4) dy)
+                                  bz  (+ (* s1z 4) dz)
+                                  cxb (+ (- 0.0 hext) (* (+ (Double.from-int (* bx 4)) 2.0) vs))
+                                  cyb (+ (- 0.0 hext) (* (+ (Double.from-int (* by 4)) 2.0) vs))
+                                  czb (+ (- 0.0 hext) (* (+ (Double.from-int (* bz 4)) 2.0) vs))
+                                  msb (~sdf-fn cxb cyb czb)
+                                  db  @(MatSDF.d &msb)]
+                              (do
+                                (SdfBakeStats.set-sdf-evals! &stats (+ @(SdfBakeStats.sdf-evals &stats) 1))
+                                (if (> db (+ r-brk (* 0.6 vs)))
+                                  (SdfBakeStats.set-pruned-air! &stats (+ @(SdfBakeStats.pruned-air &stats) 1))
+                                  (if (< db (- 0.0 (+ r-brk (* 0.6 vs))))
+                                    (let [mb   (Int.clamp 1 255 (Float.round @(MatSDF.mat &msb)))
+                                          liq? (~is-liquid-mat? mb)]
+                                      (do
+                                        (SdfBakeStats.set-folded-solid! &stats (+ @(SdfBakeStats.folded-solid &stats) 1))
+                                        (FvmMatter.set-folded-brick! blas ring-pool bx by bz mb liq?)))
+                                    ;; Surface-crossing `4x4x4` brick -> compute smooth cut-cell `0..65535` fills!
+                                    (do
+                                      (SdfBakeStats.set-surface-bricks! &stats (+ @(SdfBakeStats.surface-bricks &stats) 1))
+                                      (for [lz 0 4]
+                                        (for [ly 0 4]
+                                          (for [lx 0 4]
+                                            (let [vx (+ (* bx 4) lx)
+                                                  vy (+ (* by 4) ly)
+                                                  vz (+ (* bz 4) lz)
+                                                  px (+ (- 0.0 hext) (* (+ (Double.from-int vx) 0.5) vs))
+                                                  py (+ (- 0.0 hext) (* (+ (Double.from-int vy) 0.5) vs))
+                                                  pz (+ (- 0.0 hext) (* (+ (Double.from-int vz) 0.5) vs))
+                                                  mv (~sdf-fn px py pz)
+                                                  dv (* @(MatSDF.d &mv) inv-v)
+                                                  fl (csdf-fill-q16 dv)]
+                                              (do
+                                                (SdfBakeStats.set-sdf-evals! &stats (+ @(SdfBakeStats.sdf-evals &stats) 1))
+                                                (when (> fl 0)
+                                                  (let [mi   (Int.clamp 1 255 (Float.round @(MatSDF.mat &mv)))
+                                                        liq? (~is-liquid-mat? mi)
+                                                        cell (if liq?
+                                                               (FvmCell.init 0 mi 0 0 fl 0)
+                                                               (FvmCell.init mi 0 0 fl 0 0))]
+                                                    (FvmMatter.set-cell! blas ring-pool vx vy vz &cell liq?))))))))
+                                      (FvmMatter.refresh-or-fold-brick! blas ring-pool bx by bz true))))))))))))))))
+        (ignore bd)
+        stats)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Live CSG Sphere Carve / Stamp Brush on `PyramidBlas64` (`FvmMatter`)
+  ;;    (Brick-AABB pruned: touches ONLY bricks intersecting `[center - r .. center + r]`!)
+  ;; ---------------------------------------------------------------------------
+  (defn edit-sphere-fvm! [blas ring-pool cx-vox cy-vox cz-vox rad-vox mat-id is-liq? carve?]
+    (let [bd     @(PyramidBlas64.bdim blas)
+          dm     @(PyramidBlas64.dim blas)
+          r-pad  (+ rad-vox 1.0)
+          min-bx (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (- cx-vox r-pad))) 4))
+          max-bx (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (+ cx-vox r-pad))) 4))
+          min-by (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (- cy-vox r-pad))) 4))
+          max-by (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (+ cy-vox r-pad))) 4))
+          min-bz (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (- cz-vox r-pad))) 4))
+          max-bz (Int.clamp 0 (- bd 1) (/ (Double.to-int (Double.floor (+ cz-vox r-pad))) 4))
+          edited 0]
+      (do
+        (for [bz min-bz (+ max-bz 1)]
+          (for [by min-by (+ max-by 1)]
+            (for [bx min-bx (+ max-bx 1)]
+              (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                (when (or (not carve?) (not (Uint32.= slot (u32-z))))
+                  (do
+                    (for [lz 0 4]
+                      (for [ly 0 4]
+                        (for [lx 0 4]
+                          (let [vx (+ (* bx 4) lx)
+                                vy (+ (* by 4) ly)
+                                vz (+ (* bz 4) lz)]
+                            (when (and (< vx dm) (and (< vy dm) (< vz dm)))
+                              (let [dx (- (+ (Double.from-int vx) 0.5) cx-vox)
+                                    dy (- (+ (Double.from-int vy) 0.5) cy-vox)
+                                    dz (- (+ (Double.from-int vz) 0.5) cz-vox)
+                                    d  (- (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) rad-vox)]
+                                (if carve?
+                                  (when (< d 0.5)
+                                    (let [keep-f (csdf-fill-q16 (- 0.0 d))
+                                          cur    (FvmMatter.get-cell blas ring-pool vx vy vz)
+                                          tot    (+ @(FvmCell.sol-fill &cur) (+ @(FvmCell.liq-fill &cur) @(FvmCell.gas-fill &cur)))]
+                                      (when (> tot 0)
+                                        (let [nsf (min @(FvmCell.sol-fill &cur) keep-f)
+                                              nlf (min @(FvmCell.liq-fill &cur) (- keep-f nsf))
+                                              ngf (min @(FvmCell.gas-fill &cur) (- keep-f (+ nsf nlf)))
+                                              nc  (FvmCell.init @(FvmCell.sol-mat &cur) @(FvmCell.liq-mat &cur) @(FvmCell.gas-mat &cur)
+                                                                nsf nlf ngf)]
+                                          (do
+                                            (FvmMatter.set-cell! blas ring-pool vx vy vz &nc true)
+                                            (set! edited (+ edited 1)))))))
+                                  (when (< d 0.5)
+                                    (let [add-f (csdf-fill-q16 d)]
+                                      (when (> add-f 0)
+                                        (let [nc (if is-liq?
+                                                   (FvmCell.init 0 mat-id 0 0 add-f 0)
+                                                   (FvmCell.init mat-id 0 0 add-f 0 0))]
+                                          (do
+                                            (FvmMatter.set-cell! blas ring-pool vx vy vz &nc is-liq?)
+                                            (set! edited (+ edited 1))))))))))))))
+                    (FvmMatter.refresh-or-fold-brick! blas ring-pool bx by bz (not is-liq?))))))))
+        edited)))
+)

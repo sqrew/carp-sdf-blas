@@ -1,0 +1,110 @@
+;; =============================================================================
+;; carp-sdf-blas / test/sdf_blas_test.carp
+;; `--log-memory` Verification Suite for Lipschitz SDF -> `TreeBlas64` (`1024^3`!)
+;; and `carp-fvm` `PyramidBlas64` Baking + Live CSG Sphere Carve/Stamp
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "../carp-sdf-blas.carp")
+
+(use Double)
+
+;; Multi-material CSG asteroid with molten magma core (`mat 1` rock shell, `mat 4` iron core)
+(defn relic-sdf [x y z]
+  (let [outer  (CSG.sd-chamfer-box x y z 0.16 0.10 0.10 0.02)
+        bore   (- (CSG.len2 y z) 0.030)
+        shell  (CSG.dmax outer (- 0.0 bore))
+        core   (CSG.sd-sphere x y z 0.020)]
+    (if (< core shell)
+      (MatSDF.init core 4.0f)
+      (MatSDF.init shell 1.0f))))
+
+;; Mixed solid basin (`mat 1`) holding an underground liquid water pocket (`mat 2`)
+(defn grotto-sdf [x y z]
+  (let [planet (CSG.sd-sphere x y z 1.15)
+        cave   (CSG.sd-sphere x (+ y 0.15) z 0.55)
+        rock   (CSG.dmax planet (- 0.0 cave))
+        lake   (CSG.dmax cave y)] ;; liquid water fills lower half (`y <= 0`) of cave!
+    (if (< lake rock)
+      (MatSDF.init lake 2.0f)
+      (MatSDF.init rock 1.0f))))
+
+(defn is-water? [m] (= m 2))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; 1. Sign-preserving `SdfCodec` invariants
+      (let [p-neg  (SdfCodec.pack 3 -0.001)
+            p-zero (SdfCodec.pack 3 0.0)
+            p-pos  (SdfCodec.pack 3 0.001)]
+        (do
+          (set! state (Test.assert-true &state (SdfCodec.inside? p-neg)
+                        "Slightly negative SDF (-0.001) strictly quantizes <= 128 (inside)"))
+          (set! state (Test.assert-equal &state 128 (SdfCodec.sdf-q8 p-zero)
+                        "Exact 0.0 SDF quantizes to 128"))
+          (set! state (Test.assert-true &state (not (SdfCodec.inside? p-pos))
+                        "Slightly positive SDF (+0.001) strictly quantizes >= 129 (outside)"))))
+
+      ;; 2. Lipschitz Top-Down `1024^3` (`1,073,741,824` virtual voxels!) `TreeBlas64` Bake!
+      (let [npool (SlabPool.new 3 64 512)
+            lpool (SlabPool.new 1 64 1024)
+            t1024 (TreeBlas64.new 5 1) ;; depth 5 => 1024^3 = 1.07 BILLION virtual voxels!
+            stats (SdfBaker.bake-tree! &t1024 &npool &lpool &relic-sdf 0.001 1.05)
+            vox   (TreeBlas64.occupied-voxels &t1024 &npool)
+            hit   (TreeBlas64.raycast-local &t1024 &npool &lpool 10.0 512.5 512.5 1.0 0.0 0.0 2000.0)]
+        (do
+          (set! state (Test.assert-true &state (> vox 1000000l)
+                        "1024^3 CSG relic bake populates millions of virtual voxels"))
+          ;; Lipschitz pruning + FOLD_BIT evaluates < 0.75% of 1,073,741,824 (> 99.25% pruned)!
+          (set! state (Test.assert-true &state (< @(SdfBakeStats.sdf-evals &stats) 8000000)
+                        "Lipschitz pruning evaluates < 0.75% of 1.07B voxels (> 99.25% pruned)"))
+          (set! state (Test.assert-true &state (> @(SdfBakeStats.folded-solid &stats) 100)
+                        "Deep solid sub-cubes fold inline via FOLD_BIT"))
+          (set! state (Test.assert-true &state @(BlasRayHit.hit &hit)
+                        "Axial sight-bore ray hits suspended iron core (mat 4) inside hollow relic"))
+          (set! state (Test.assert-equal &state 4 (SdfCodec.mat @(BlasRayHit.payload &hit))
+                        "Axial ray through bore hits mat 4 crystal core directly!"))
+          (TreeBlas64.clear! &t1024 &npool &lpool)
+          (set! state (Test.assert-equal &state 0 @(SlabPool.live-slots &npool)
+                        "1024^3 TreeBlas64 frees 100% of node slots"))))
+
+      ;; 3. Top-Down `64^3` `carp-fvm` `PyramidBlas64` Bake + Live Sphere Carve + FVM Step (`Δ = 0`!)
+      (let [mpool (RingPool.new 256 1024)
+            mblas (PyramidBlas64.new &mpool 64 4)
+            stats (SdfBaker.bake-fvm-pyramid! &mblas &mpool &grotto-sdf 0.05 &is-water? 1.05)]
+        (do
+          (set! state (Test.assert-true &state (> @(SdfBakeStats.folded-solid &stats) 50)
+                        "FVM pyramid baker folds deep rock & deep lake bricks into FOLD_BIT"))
+          (set! state (Test.assert-true &state (< @(SdfBakeStats.sdf-evals &stats) 120000)
+                        "FVM pyramid baker prunes majority of 262,144 voxels"))
+
+          ;; Verify underground lake center `(32, 26, 32)` baked as Liquid Water (`mat 2`)!
+          (let [c-lake (FvmMatter.get-cell &mblas &mpool 32 26 32)]
+            (set! state (Test.assert-equal &state 2 @(FvmCell.liq-mat &c-lake)
+                          "Underground cave lower half baked directly as liquid Water (mat 2)")))
+
+          ;; Carve a sphere tunnel through the rock floor (`(32, 14, 32)`, `r = 5.0`), then run FVM and verify 0 mass drift!
+          (let [carved (SdfBaker.edit-sphere-fvm! &mblas &mpool 32.0 14.0 32.0 5.0 0 false true)
+                q-post (FvmMatter.total-quanta &mblas &mpool)
+                tlas   (TlasIndex.new 0.05)
+                mtbl   (FvmMaterialTable.new 16)
+                rtbl   (FvmReactionTable.new)
+                im     (TlasIndex.add! &tlas &(Vector3.init 0.0 0.0 0.0) &(Quaternion.identity) 0.05 64 0 TLAS_LAYER_MATTER 1)
+                grav   (Vector3.init 0.0 -1.0 0.0)]
+            (do
+              (FvmMaterialTable.register-alchemy-defaults! &mtbl)
+              (set! state (Test.assert-true &state (> carved 50)
+                            "edit-sphere-fvm! carves tunnel through folded rock floor"))
+              (for [s 0 4]
+                (FvmSolver.step-coupled-matter! &tlas im &mblas &mpool false -1 &mblas &mpool 2930 &mtbl &rtbl &grav))
+              (set! state (Test.assert-equal &state q-post (FvmMatter.total-quanta &mblas &mpool)
+                            "Baked + carved FVM grotto drains water with exact 0-quanta mass drift"))))
+
+          (PyramidBlas64.clear! &mblas &mpool)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
+                        "Baked FVM PyramidBlas64 frees all RingPool bricks"))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))
