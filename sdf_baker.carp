@@ -7,8 +7,8 @@
 ;;   2. `PyramidBlas64` (`FvmMatter` volume-fraction `0..65535` + `FOLD_BIT` interiors!)
 ;; =============================================================================
 
-(load "../carp-csg/csg.carp")
-(load "../carp-fvm/carp-fvm.carp")
+(load-once "../carp-csg/csg.carp")
+(load-once "../carp-fvm/carp-fvm.carp")
 (relative-include "sdf_bits.h")
 
 (use Double)
