@@ -1,14 +1,30 @@
 ;; =============================================================================
 ;; carp-sdf-blas / test/sdf_blas_test.carp
-;; `--log-memory` Verification Suite for Lipschitz SDF -> `TreeBlas64` (`1024^3`!)
-;; and `carp-fvm` `PyramidBlas64` Baking + Live CSG Sphere Carve/Stamp
+;; `--log-memory` + Radeon RX 580 WGSL Verification Suite for:
+;;   1. Sign-Preserving `SdfCodec` & `1024^3` Lipschitz `TreeBlas64` Baking
+;;   2. `64^3` `carp-fvm` `PyramidBlas64` Cut-Cell Baking + Zero-Drift Fluid Drain
+;;   3. `BaseSDF (+) SparseDeltaBlas` (`SdfDeltaBlas`): `0`-Slot Untouched Space,
+;;      `FOLD_BIT` Cavern Compression, `Carve -> Stamp -> Re-Carve` CSG Commutativity,
+;;      and Zero-Overshoot Far-Field Lipschitz Sphere Tracing
+;;   4. Gridless Walk-on-Spheres (`SdfWos`): Analytical 3D Laplace Shell, 3D Poisson
+;;      Interior Source, 3D Screened-Poisson / Implicit-Heat Yukawa Mode, Variance-
+;;      Reduced 1-Step Gradient `grad u`, & Hybrid `BaseSDF (+) SparseDeltaBlas` PDE!
+;;   5. Live Radeon RX 580 WebGPU Pipeline Compilation (`SdfWosWGSL`)
 ;; =============================================================================
 
 (load "Test.carp")
 (use Test)
+(load "WGPU.carp")
 (load "../carp-sdf-blas.carp")
 
 (use Double)
+(use Vector3)
+
+(defn rel-err [a b]
+  (/ (Double.abs (- a b)) (max 0.000000001 (Double.abs b))))
+
+(defn vec-rel-err [a b]
+  (/ (Vector3.mag &(Vector3.sub a b)) (max 0.000000001 (Vector3.mag b))))
 
 ;; Multi-material CSG asteroid with molten magma core (`mat 1` rock shell, `mat 4` iron core)
 (defn relic-sdf [x y z]
@@ -25,12 +41,62 @@
   (let [planet (CSG.sd-sphere x y z 1.15)
         cave   (CSG.sd-sphere x (+ y 0.15) z 0.55)
         rock   (CSG.dmax planet (- 0.0 cave))
-        lake   (CSG.dmax cave y)] ;; liquid water fills lower half (`y <= 0`) of cave!
+        lake   (CSG.dmax cave y)]
     (if (< lake rock)
       (MatSDF.init lake 2.0f)
       (MatSDF.init rock 1.0f))))
 
 (defn is-water? [m] (= m 2))
+
+;; Procedural infinite bedrock planet (`mat 1`, radius `1.2 m`)
+(defn bedrock-base-sdf [x y z]
+  (MatSDF.init (CSG.sd-sphere x y z 1.20) 1.0f))
+
+;; Empty-sky procedural SDF (`+100.0 m` everywhere) for testing additive stamps in open space
+(defn empty-sky-sdf [x y z]
+  (do (ignore x) (ignore y) (ignore z)
+      (MatSDF.init 100.0 0.0f)))
+
+;; Concentric spherical shell `0.5 <= r <= 2.0` (`d > 0` inside annular gap!):
+;;   - Inner sphere `r <= 0.5`: `d <= 0`, `mat = 1` (`u = 100`)
+;;   - Outer wall   `r >= 2.0`: `d <= 0`, `mat = 2` (`u = 0`)
+(defn concentric-shell-sdf [x y z]
+  (let [r     (CSG.len3 x y z)
+        d-in  (- r 0.5)
+        d-out (- 2.0 r)]
+    (if (< d-in d-out)
+      (MatSDF.init d-in  1.0f)
+      (MatSDF.init d-out 2.0f))))
+
+(defn shell-bc [x y z mat]
+  (do (ignore x) (ignore y) (ignore z)
+      (if (= mat 1) 100.0 0.0)))
+
+(defn zero-src [x y z]
+  (do (ignore x) (ignore y) (ignore z) 0.0))
+
+;; Solid sphere `r <= 1.5` (`d < 0` inside!) for interior 3D Poisson `-nabla^2 u = 12.0`
+(defn poisson-ball-sdf [x y z]
+  (MatSDF.init (CSG.sd-sphere x y z 1.5) 1.0f))
+
+(defn const10-bc [x y z mat]
+  (do (ignore x) (ignore y) (ignore z) (ignore mat) 10.0))
+
+(defn const12-src [x y z]
+  (do (ignore x) (ignore y) (ignore z) 12.0))
+
+;; Unit ball `r <= 1.0` (`d < 0` inside!) for 3D Screened-Poisson `(-nabla^2 + 4) u = 0` (`u = cosh(2x)`)
+(defn unit-ball-sdf [x y z]
+  (MatSDF.init (CSG.sd-sphere x y z 1.0) 1.0f))
+
+(defn cosh2x-bc [x y z mat]
+  (do (ignore y) (ignore z) (ignore mat)
+      (* 0.5 (+ (Double.exp (* 2.0 x)) (Double.exp (* -2.0 x))))))
+
+;; Hybrid cavern thermal BC: `mat 7` stamped magma core = `1000.0 K`, `mat 1` bedrock = `300.0 K`
+(defn hybrid-cavern-bc [x y z mat]
+  (do (ignore x) (ignore y) (ignore z)
+      (if (= mat 7) 1000.0 300.0)))
 
 (defn main []
   (let [state (Test.State.init 0 0)]
@@ -50,14 +116,13 @@
       ;; 2. Lipschitz Top-Down `1024^3` (`1,073,741,824` virtual voxels!) `TreeBlas64` Bake!
       (let [npool (SlabPool.new 3 64 512)
             lpool (SlabPool.new 1 64 1024)
-            t1024 (TreeBlas64.new 5 1) ;; depth 5 => 1024^3 = 1.07 BILLION virtual voxels!
+            t1024 (TreeBlas64.new 5 1)
             stats (SdfBaker.bake-tree! &t1024 &npool &lpool &relic-sdf 0.001 1.05)
             vox   (TreeBlas64.occupied-voxels &t1024 &npool)
             hit   (TreeBlas64.raycast-local &t1024 &npool &lpool 10.0 512.5 512.5 1.0 0.0 0.0 2000.0)]
         (do
           (set! state (Test.assert-true &state (> vox 1000000l)
                         "1024^3 CSG relic bake populates millions of virtual voxels"))
-          ;; Lipschitz pruning + FOLD_BIT evaluates < 0.75% of 1,073,741,824 (> 99.25% pruned)!
           (set! state (Test.assert-true &state (< @(SdfBakeStats.sdf-evals &stats) 8000000)
                         "Lipschitz pruning evaluates < 0.75% of 1.07B voxels (> 99.25% pruned)"))
           (set! state (Test.assert-true &state (> @(SdfBakeStats.folded-solid &stats) 100)
@@ -80,12 +145,10 @@
           (set! state (Test.assert-true &state (< @(SdfBakeStats.sdf-evals &stats) 120000)
                         "FVM pyramid baker prunes majority of 262,144 voxels"))
 
-          ;; Verify underground lake center `(32, 26, 32)` baked as Liquid Water (`mat 2`)!
           (let [c-lake (FvmMatter.get-cell &mblas &mpool 32 26 32)]
             (set! state (Test.assert-equal &state 2 @(FvmCell.liq-mat &c-lake)
                           "Underground cave lower half baked directly as liquid Water (mat 2)")))
 
-          ;; Carve a sphere tunnel through the rock floor (`(32, 14, 32)`, `r = 5.0`), then run FVM and verify 0 mass drift!
           (let [carved (SdfBaker.edit-sphere-fvm! &mblas &mpool 32.0 14.0 32.0 5.0 0 false true)
                 q-post (FvmMatter.total-quanta &mblas &mpool)
                 tlas   (TlasIndex.new 0.05)
@@ -105,6 +168,156 @@
           (PyramidBlas64.clear! &mblas &mpool)
           (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
                         "Baked FVM PyramidBlas64 frees all RingPool bricks"))))
+
+      ;; 4. `BaseSDF (+) SparseDeltaBlas` (`SdfDeltaBlas`) Hybrid CSG + `WoS` Cavern Thermal PDE!
+      (let [dpool (RingPool.new 64 2048)
+            delta (SdfDeltaBlas.new &dpool 64 &(Vector3.init 0.0 0.0 0.0) 0.04)
+            z0    (Vector3.init 0.0 0.0 0.0)]
+        (do
+          (set! state (Test.assert-equal &state 0 (SdfDeltaBlas.active-brick-count &delta)
+                        "Untouched SdfDeltaBlas uses 0 directory bricks and 0 RingPool slots"))
+          (set! state (Test.assert-true &state (< (Double.abs (- @(MatSDF.d &(SdfDeltaBlas.eval &delta &dpool &bedrock-base-sdf &z0)) -1.20)) 0.000001)
+                        "Untouched SdfDeltaBlas returns exact analytical BaseSDF (-1.20m)"))
+
+          ;; Step A: Carve a large `R = 0.72 m` underground cavern inside solid `1.20 m` bedrock
+          (ignore (SdfDeltaBlas.carve-sphere! &delta &dpool &z0 0.72))
+          (set! state (Test.assert-true &state (> (SdfDeltaBlas.folded-brick-count &delta) 0)
+                        "Deep carved cavern interior folds into FOLD_BIT delta bricks (0 RingPool slots)"))
+          (set! state (Test.assert-true &state (> @(MatSDF.d &(SdfDeltaBlas.eval &delta &dpool &bedrock-base-sdf &z0)) 0.12)
+                        "Carved cavern center transitions from solid (-1.20) to empty air (> 0)"))
+
+          ;; Step B: Stamp a hot `mat 7` magma core (`R = 0.26 m`) right inside the carved cavern!
+          (ignore (SdfDeltaBlas.stamp-sphere! &delta &dpool &z0 0.26 7))
+          (let [ms-core (SdfDeltaBlas.eval &delta &dpool &bedrock-base-sdf &z0)]
+            (set! state (Test.assert-true &state (and (< @(MatSDF.d &ms-core) -0.10)
+                                                      (= 7 (Float.round @(MatSDF.mat &ms-core))))
+                          "Stamped magma core (mat 7) materializes inside previously carved cavern")))
+
+          ;; Solve steady 3D heat conduction (`-nabla^2 T = 0`) inside the hybrid cavern air gap
+          ;; between the `1000 K` stamped magma core (`r = 0.26`) and `300 K` carved bedrock wall (`r = 0.72`)!
+          ;; Exact analytical spherical shell temperature at `r = 0.48`:
+          ;;   `T(0.48) = 300 + 700 * (1/0.48 - 1/0.72) / (1/0.26 - 1/0.72) = 300 + 700 * 0.69444 / 2.45726 = 497.83 K`!
+          (let [wcfg  (SdfWos.default-config 400 0.002 0.0 false false)
+                q-cav (Vector3.init 0.48 0.0 0.0)
+                wres  (SdfWos.solve-hybrid-point &wcfg &delta &dpool &bedrock-base-sdf &hybrid-cavern-bc &zero-src &q-cav 4242l)
+                t-val @(SdfWosResult.value &wres)
+                g-val (SdfWosResult.gradient &wres)]
+            (do
+              (set! state (Test.assert-true &state (< (rel-err t-val 497.83) 0.08)
+                            "Hybrid WoS solves Laplace temperature inside BaseSDF (+) SparseDeltaBlas cavern"))
+              (set! state (Test.assert-true &state (< @(Vector3.x g-val) -200.0)
+                            "Hybrid WoS 1-step temperature gradient points inward (-X) toward hot stamped magma core"))))
+
+          ;; Step C: Re-carve a box bore (`0.40 x 0.09 x 0.09`) straight through the stamped magma core!
+          (ignore (SdfDeltaBlas.carve-box! &delta &dpool &z0 &(Vector3.init 0.40 0.09 0.09)))
+          (let [ms-bore (SdfDeltaBlas.eval &delta &dpool &bedrock-base-sdf &z0)
+                ms-rim  (SdfDeltaBlas.eval &delta &dpool &bedrock-base-sdf &(Vector3.init 0.0 0.19 0.0))]
+            (do
+              (set! state (Test.assert-true &state (> @(MatSDF.d &ms-bore) 0.02)
+                            "Re-carving drills clean air bore straight through stamped mat-7 core"))
+              (set! state (Test.assert-true &state (and (< @(MatSDF.d &ms-rim) -0.02)
+                                                        (= 7 (Float.round @(MatSDF.mat &ms-rim))))
+                            "Off-axis rim of stamped mat-7 core remains intact after axial bore carve"))))
+
+          ;; Step D: Far-field Zero-Overshoot Lipschitz Sphere-Trace onto a floating stamped orb in empty sky!
+          (SdfDeltaBlas.clear! &delta &dpool)
+          (ignore (SdfDeltaBlas.stamp-sphere! &delta &dpool &(Vector3.init 0.25 0.0 0.0) 0.22 9))
+          (let [thit (SdfDeltaBlas.sphere-trace
+                       &delta &dpool &empty-sky-sdf
+                       &(Vector3.init -5.0 0.0 0.0) &(Vector3.init 1.0 0.0 0.0)
+                       10.0 0.001 96)]
+            (do
+              (set! state (Test.assert-true &state (and @(SdfTraceHit.hit &thit) (= 9 @(SdfTraceHit.mat &thit)))
+                            "Far-field ray (-5m) never overshoots newly stamped orb in +100m empty sky"))
+              (set! state (Test.assert-true &state (< (Double.abs (- @(SdfTraceHit.t &thit) 5.03)) 0.03)
+                            "Hybrid sphere-trace lands on exact front surface (t == 5.03m) of stamped orb"))
+              (set! state (Test.assert-true &state (< @(Vector3.x (SdfTraceHit.normal &thit)) -0.98)
+                            "Tetrahedral hybrid normal points cleanly along -X"))))
+
+          (SdfDeltaBlas.clear! &delta &dpool)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &dpool)
+                        "SdfDeltaBlas.clear! frees 100% of RingPool slots"))))
+
+      ;; 5. Gridless Walk-on-Spheres (`SdfWos`) Analytical 3D PDE Benchmarks!
+      ;; 5A. 3D Laplace Spherical Shell (`0.5 <= r <= 2.0`, `u(0.5)=100`, `u(2.0)=0`):
+      ;;     At `(1.0, 0, 0)`: exact `u = 100/3 = 33.333333`, exact `grad u = (-66.666667, 0, 0)`!
+      (let [cfg-lap  (SdfWos.default-config 6400 0.0005 0.0 false false)
+            res-lap  (SdfWos.solve-point &cfg-lap &concentric-shell-sdf &shell-bc &zero-src &(Vector3.init 1.0 0.0 0.0) 1337l)
+            g-exact  (Vector3.init -66.6666667 0.0 0.0)]
+        (do
+          (set! state (Test.assert-true &state (< (rel-err @(SdfWosResult.value &res-lap) 33.3333333) 0.025)
+                        "WoS 3D Laplace concentric shell matches exact 100/3 potential within < 2.5%"))
+          (set! state (Test.assert-true &state (< (vec-rel-err (SdfWosResult.gradient &res-lap) &g-exact) 0.06)
+                        "WoS 1-step antithetic Fibonacci gradient matches exact -200/(3*r^2) within < 6%"))
+          (set! state (Test.assert-true &state (< @(SdfWosResult.mean-steps &res-lap) 28.0)
+                        "WoS converges in ~24 average sphere leaps (1/(1-ln2) * ln(R/eps)) with zero mesh/grid"))))
+
+      ;; 5B. 3D Interior Poisson (`-nabla^2 u = 12.0` inside `r < 1.5`, `u(1.5) = 10.0`, `solve-interior? = true`):
+      ;;     Exact `u(x) = 10 + 2*(2.25 - r^2)`, `grad u(x) = -4*x`!
+      ;;     At `(0.5, -0.4, 0.3)` (`r^2 = 0.50`): `u = 13.50`, `grad u = (-2.0, 1.6, -1.2)`!
+      (let [cfg-poi (SdfWos.default-config 6400 0.0005 0.0 true true)
+            pt-poi  (Vector3.init 0.5 -0.4 0.3)
+            res-poi (SdfWos.solve-point &cfg-poi &poisson-ball-sdf &const10-bc &const12-src &pt-poi 7777l)
+            gp-ex   (Vector3.init -2.0 1.6 -1.2)]
+        (do
+          (set! state (Test.assert-true &state (< (rel-err @(SdfWosResult.value &res-poi) 13.50) 0.015)
+                        "WoS 3D Interior Poisson (-nabla^2 u = 12) matches exact 13.50 within < 1.5%"))
+          (set! state (Test.assert-true &state (< (vec-rel-err (SdfWosResult.gradient &res-poi) &gp-ex) 0.06)
+                        "WoS 3D Interior Poisson gradient matches exact -4*x within < 6%"))))
+
+      ;; 5C. 3D Screened-Poisson / Implicit-Heat (`(-nabla^2 + 4) u = 0` inside `r < 1.0`, `u = cosh(2x)`):
+      ;;     At `(0.35, 0, 0)`: `u = cosh(0.7) = 1.255169`, `grad u = (2*sinh(0.7), 0, 0) = (1.517167, 0, 0)`!
+      (let [cfg-yuk (SdfWos.default-config 6400 0.0005 4.0 true false)
+            res-yuk (SdfWos.solve-point &cfg-yuk &unit-ball-sdf &cosh2x-bc &zero-src &(Vector3.init 0.35 0.0 0.0) 9001l)
+            gy-ex   (Vector3.init 1.5171674 0.0 0.0)]
+        (do
+          (set! state (Test.assert-true &state (< (rel-err @(SdfWosResult.value &res-yuk) 1.2551690) 0.015)
+                        "WoS 3D Screened-Poisson / Implicit-Heat (sigma=4) matches cosh(2x) within < 1.5%"))
+          (set! state (Test.assert-true &state (< (vec-rel-err (SdfWosResult.gradient &res-yuk) &gy-ex) 0.06)
+                        "WoS 3D Screened-Poisson exact Wronskian gradient matches 2*sinh(2x) within < 6%"))))
+
+      ;; 6. Live Radeon RX 580 WebGPU Compilation of Unified `BaseSDF (+) SparseDeltaBlas` + `Walk-on-Spheres` WGSL!
+      (let [wgsl (String.concat &[
+                   (SdfWosWGSL.delta-overlay-wgsl "delta_dir" "delta_hdr" "delta_pool")
+                   @"@group(0) @binding(0) var<storage, read> delta_dir:  array<u32>;\n"
+                   @"@group(0) @binding(1) var<storage, read> delta_hdr:  array<u32>;\n"
+                   @"@group(0) @binding(2) var<storage, read> delta_pool: array<u32>;\n"
+                   @"@group(0) @binding(3) var<uniform> delta_meta: SdfDeltaMetaGPU;\n"
+                   @"@group(0) @binding(4) var<uniform> wos_cfg: SdfWosParamsGPU;\n"
+                   @"@group(0) @binding(5) var<storage, read_write> wos_out: array<SdfWosResultGPU, 64>;\n\n"
+                   @"fn scene_sdf(pt: vec3<f32>) -> vec2<f32> {\n"
+                   @"    let base_dm = vec2<f32>(length(pt) - 1.2, 1.0);\n"
+                   @"    return csdf_eval_delta_gpu(pt, base_dm, delta_meta);\n"
+                   @"}\n"
+                   @"fn scene_bc(pt: vec3<f32>, mat_id: i32) -> f32 {\n"
+                   @"    return select(300.0 + pt.y * 0.0, 1000.0, mat_id == 7);\n"
+                   @"}\n"
+                   @"fn scene_src(pt: vec3<f32>) -> f32 {\n"
+                   @"    return 0.0 * pt.x;\n"
+                   @"}\n"
+                   (SdfWosWGSL.solver-wgsl "scene_sdf" "scene_bc" "scene_src")
+                   @"@compute @workgroup_size(64)\n"
+                   @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                   @"    let p = vec3<f32>(0.45 + f32(gid.x) * 0.002, 0.0, 0.0);\n"
+                   @"    wos_out[gid.x] = csdf_wos_solve(p, wos_cfg, gid.x * 747796405u + 1u);\n"
+                   @"}\n"
+                 ])]
+        (match (WGPU.create-context)
+          (Result.Error e)
+            (do (println* "WGPU context error: " &e)
+                (set! state (Test.assert-true &state false "RX 580 WGPU context created")))
+          (Result.Success ctx)
+            (match (WGPU.create-pipeline ctx &wgsl "cs_main")
+              (Result.Error pe)
+                (do (WGPU.free-context ctx)
+                    (println* "WGSL compile error: " &pe)
+                    (set! state (Test.assert-true &state false "SdfWosWGSL compiled on RX 580")))
+              (Result.Success pipe)
+                (do
+                  (WGPU.free-pipeline pipe)
+                  (WGPU.free-context ctx)
+                  (set! state (Test.assert-true &state true
+                                "SdfWosWGSL BaseSDF (+) SparseDeltaBlas + Walk-on-Spheres compiled on Radeon RX 580"))))))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

@@ -1,0 +1,315 @@
+;; =============================================================================
+;; carp-sdf-blas / sdf_wos.carp
+;; Gridless Monte Carlo Walk-on-Spheres (`WoS`) 3D Elliptic & Implicit-Heat PDE Solver
+;;
+;; Solves `(-nabla^2 + sigma) u(x) = f(x)` in `Omega` with `u = g(x, mat)` on `dOmega`:
+;;   - `sigma == 0.0` : 3D Laplace (`f == 0`) & 3D Poisson (`f != 0`)
+;;   - `sigma >  0.0` : 3D Screened-Poisson / Yukawa & Unconditionally-Stable
+;;                      Backward-Euler Implicit Heat Step (`sigma = 1 / (alpha * dt)`)!
+;;
+;; Key Mathematical Upgrades:
+;;   1. Stratified Antithetic Fibonacci 1st-Ball Pairing `(+omega_k, -omega_k)`:
+;;      cancels linear variance in `u(x_0)` AND cancels both constant `u_0` & quadratic
+;;      Hessian curvature `H` in the 1-step gradient `grad u(x_0)`!
+;;   2. Singularity-Free `Beta(2, 2)` (`median(U_1, U_2, U_3)`) Ball Green's Sampling
+;;      + Exact 3D Wronskian Yukawa Dipole Gradient Kernel.
+;;   3. Closest-Point Newton Boundary Projection `x_proj = x - d * grad(d)` (`O(eps^2)`).
+;;   4. Works seamlessly on pure `MatSDF` functions AND `BaseSDF (+) SparseDeltaBlas`!
+;; =============================================================================
+
+(use Double)
+(use Vector3)
+
+(deftemplate csdf-rng-init-c (Fn [Long] Uint64)
+  "uint64_t $NAME(long seed)"
+  "$DECL { uint64_t s = (uint64_t)seed ^ 0x9E3779B97F4A7C15ULL; (void)csdf_pcg32(&s); return s; }")
+
+(deftemplate csdf-rng-ptr-c (Fn [(Ref Uint64 q)] (Ptr Uint64))
+  "uint64_t* $NAME(uint64_t* p)" "$DECL { return p; }")
+
+(deftemplate csdf-rand01-c (Fn [(Ptr Uint64)] Double)
+  "double $NAME(uint64_t* rng)" "$DECL { return csdf_rand01(rng); }")
+
+(deftemplate csdf-sphere-dir-c (Fn [(Ptr Uint64) (Ptr Double)] ())
+  "void $NAME(uint64_t* rng, double* out3)" "$DECL { csdf_sample_sphere_dir(rng, out3); }")
+
+(deftemplate csdf-fib-dir-c (Fn [Int Int Double Double (Ptr Double)] ())
+  "void $NAME(int k, int n, double rp, double jz, double* out3)"
+  "$DECL { csdf_fibonacci_dir(k, n, rp, jz, out3); }")
+
+(deftemplate csdf-beta22-c (Fn [(Ptr Uint64)] Double)
+  "double $NAME(uint64_t* rng)" "$DECL { return csdf_sample_beta22(rng); }")
+
+(deftemplate csdf-wsurf-c (Fn [Double] Double)
+  "double $NAME(double z)" "$DECL { return csdf_yukawa_wsurf(z); }")
+
+(deftemplate csdf-wvol-c (Fn [Double Double Double] Double)
+  "double $NAME(double r, double z, double s)" "$DECL { return csdf_yukawa_wvol_beta22(r, z, s); }")
+
+(deftemplate csdf-grad-sc-c (Fn [Double Double] Double)
+  "double $NAME(double r0, double z0)" "$DECL { return csdf_yukawa_grad_surf_coeff(r0, z0); }")
+
+(deftemplate csdf-grad-vc-c (Fn [Double Double Double] Double)
+  "double $NAME(double r0, double z0, double s)" "$DECL { return csdf_yukawa_grad_vol_coeff(r0, z0, s); }")
+
+(deftype SdfWosConfig [
+  num-walks       Int    ;; Total Monte Carlo walks (rounded up to even for antithetic pairs)
+  max-steps       Int    ;; Max sphere hops per walk (e.g. `64`)
+  eps-shell       Double ;; Stopping shell thickness around `dOmega` (e.g. `0.001`)
+  sigma           Double ;; Screening `sigma >= 0` in `(-nabla^2 + sigma) u = f` (`0` = Laplace/Poisson)
+  max-domain-r    Double ;; Far-field bounding sphere radius around query `pt` (`mat = 0` on outer sphere)
+  solve-interior? Bool   ;; `false` => domain is `{d > 0}` (air/fluid); `true` => domain is `{d < 0}` (solid interior)
+  has-source?     Bool   ;; `true` => evaluate volumetric RHS `src-fn`; `false` => pure homogeneous speedup
+])
+
+(deftype SdfWosResult [
+  value         Double           ;; Estimated solution `u(pt)`
+  gradient      (Vector3 Double) ;; Variance-reduced 1-step gradient `grad u(pt)`
+  std-error     Double           ;; Standard error of `value` across antithetic pairs
+  mean-steps    Double           ;; Mean Walk-on-Spheres hops per walk
+  boundary-hits Int              ;; Walks reaching `|d| <= eps-shell` (or far-field `max-domain-r`)
+])
+
+(defmodule SdfWos
+  (defn default-config [num-walks eps-shell sigma solve-interior? has-source?]
+    (SdfWosConfig.init
+      (if (> num-walks 4) num-walks 128)
+      64
+      (if (> eps-shell 0.000001) eps-shell 0.001)
+      (if (> sigma 0.0) sigma 0.0)
+      250.0
+      solve-interior?
+      has-source?))
+
+  ;; Configure an unconditionally-stable Backward-Euler Implicit Heat Diffusion step:
+  ;;   `(I - alpha * dt * nabla^2) u^{n+1} = u^n`  <=>  `(-nabla^2 + sigma) u^{n+1} = sigma * u^n`
+  ;; Pass `(fn [x y z] (* sigma (u-prev x y z)))` as `src-fn`!
+  (defn implicit-heat-config [num-walks eps-shell thermal-alpha dt solve-interior?]
+    (let [adt (* (if (> thermal-alpha 0.000000001) thermal-alpha 1.0)
+                 (if (> dt 0.000000001) dt 0.01))
+          sig (/ 1.0 adt)]
+      (default-config num-walks eps-shell sig solve-interior? true)))
+
+  ;; 4-tap tetrahedral gradient of raw `sdf-fn` for closest-point Newton boundary projection (`O(eps^2)`)!
+  (defn- project-to-boundary [sdf-fn px py pz d-raw eps]
+    (let [h  (if (> eps 0.000001) eps 0.0005)
+          d0 @(MatSDF.d &(~sdf-fn (+ px h) (- py h) (- pz h)))
+          d1 @(MatSDF.d &(~sdf-fn (- px h) (- py h) (+ pz h)))
+          d2 @(MatSDF.d &(~sdf-fn (- px h) (+ py h) (- pz h)))
+          d3 @(MatSDF.d &(~sdf-fn (+ px h) (+ py h) (+ pz h)))
+          gx (+ (- d0 d1) (- d3 d2))
+          gy (+ (- (- d3 d0) d1) d2)
+          gz (+ (- (- d3 d0) d2) d1)
+          gm (Double.sqrt (+ (* gx gx) (+ (* gy gy) (* gz gz))))]
+      (if (> gm 0.000000000001)
+        (let [inv (/ d-raw gm)]
+          (Vector3.init (- px (* gx inv))
+                        (- py (* gy inv))
+                        (- pz (* gz inv))))
+        (Vector3.init px py pz))))
+
+  ;; Execute a single continuation Walk-on-Spheres trajectory starting at `(sx, sy, sz)`.
+  ;; Accumulates `[steps, hit_count]` into `io-counters[0..1]`.
+  (defn- run-continuation-walk [sdf-fn bc-fn src-fn
+                                sx sy sz
+                                ox0 oy0 oz0
+                                eps max-steps kappa max-r
+                                interior? has-src?
+                                rng-ptr dir3 io-counters]
+    (let [cx    sx
+          cy    sy
+          cz    sz
+          thru  1.0
+          accum 0.0
+          step  0
+          done? false]
+      (do
+        (while (and (not done?) (< step max-steps))
+          (let [ms      (~sdf-fn cx cy cz)
+                d-raw   @(MatSDF.d &ms)
+                d-dom   (if interior? (- 0.0 d-raw) d-raw)
+                mat-i   (Int.clamp 0 255 (Float.round @(MatSDF.mat &ms)))
+                dx0     (- cx ox0) dy0 (- cy oy0) dz0 (- cz oz0)
+                dist0   (Double.sqrt (+ (* dx0 dx0) (+ (* dy0 dy0) (* dz0 dz0))))
+                d-outer (- max-r dist0)
+                use-out (< d-outer d-dom)
+                r-ball  (if use-out d-outer d-dom)]
+            (if (<= r-ball eps)
+              ;; Reached `eps`-shell of `dOmega` (or far-field `max-r` sphere)!
+              (let [bp (if use-out
+                         (if (> dist0 0.000000001)
+                           (let [sc (/ max-r dist0)]
+                             (Vector3.init (+ ox0 (* dx0 sc)) (+ oy0 (* dy0 sc)) (+ oz0 (* dz0 sc))))
+                           (Vector3.init cx cy cz))
+                         (project-to-boundary sdf-fn cx cy cz d-raw eps))
+                    bm (if use-out 0 mat-i)
+                    bv (~bc-fn @(Vector3.x &bp) @(Vector3.y &bp) @(Vector3.z &bp) bm)]
+                (do
+                  (set! accum (+ accum (* thru bv)))
+                  (Array.aset! io-counters 1 (+ @(Array.unsafe-nth io-counters 1) 1))
+                  (set! done? true)))
+              ;; Step across empty ball `B(c, r_ball)`:
+              (let [z-arg (* kappa r-ball)]
+                (do
+                  (set! step (+ step 1))
+                  (when has-src?
+                    (let [sv  (csdf-beta22-c rng-ptr)
+                          wv  (csdf-wvol-c r-ball z-arg sv)
+                          rv  (* r-ball sv)]
+                      (do
+                        (csdf-sphere-dir-c rng-ptr (cblas-dbl-arr-ptr dir3))
+                        (let [yx (+ cx (* rv @(Array.unsafe-nth dir3 0)))
+                              yy (+ cy (* rv @(Array.unsafe-nth dir3 1)))
+                              yz (+ cz (* rv @(Array.unsafe-nth dir3 2)))]
+                          (set! accum (+ accum (* thru (* wv (~src-fn yx yy yz)))))))))
+                  (set! thru (* thru (csdf-wsurf-c z-arg)))
+                  ;; Russian roulette for heavy Yukawa screening (`thru < 0.001`)
+                  (if (< thru 0.001)
+                    (let [p-surv (if (> thru 0.00005) thru 0.00005)]
+                      (if (< (csdf-rand01-c rng-ptr) p-surv)
+                        (set! thru (/ thru p-surv))
+                        (set! done? true)))
+                    ())
+                  (when (not done?)
+                    (do
+                      (csdf-sphere-dir-c rng-ptr (cblas-dbl-arr-ptr dir3))
+                      (set! cx (+ cx (* r-ball @(Array.unsafe-nth dir3 0))))
+                      (set! cy (+ cy (* r-ball @(Array.unsafe-nth dir3 1))))
+                      (set! cz (+ cz (* r-ball @(Array.unsafe-nth dir3 2)))))))))))
+        ;; Fallback closest-boundary evaluation if `max-steps` reached before `eps`
+        (when (not done?)
+          (let [ms    (~sdf-fn cx cy cz)
+                d-raw @(MatSDF.d &ms)
+                mat-i (Int.clamp 0 255 (Float.round @(MatSDF.mat &ms)))
+                bp    (project-to-boundary sdf-fn cx cy cz d-raw eps)]
+            (set! accum (+ accum (* thru (~bc-fn @(Vector3.x &bp) @(Vector3.y &bp) @(Vector3.z &bp) mat-i))))))
+        (Array.aset! io-counters 0 (+ @(Array.unsafe-nth io-counters 0) step))
+        accum)))
+
+  ;; Solve `(-nabla^2 + sigma) u = f` + variance-reduced 1-step `grad u` at single `pt`!
+  ;;   - `sdf-fn`: `(Fn [Double Double Double] MatSDF)`
+  ;;   - `bc-fn` : `(Fn [Double Double Double Int] Double)` (`(x, y, z, mat_id) -> boundary value`)
+  ;;   - `src-fn`: `(Fn [Double Double Double] Double)`     (`(x, y, z) -> volumetric source f(x)`)
+  (defn solve-point [cfg sdf-fn bc-fn src-fn pt seed]
+    (let [px0     @(Vector3.x pt) py0 @(Vector3.y pt) pz0 @(Vector3.z pt)
+          eps     @(SdfWosConfig.eps-shell cfg)
+          msteps  @(SdfWosConfig.max-steps cfg)
+          sig     (if (> @(SdfWosConfig.sigma cfg) 0.0) @(SdfWosConfig.sigma cfg) 0.0)
+          kappa   (Double.sqrt sig)
+          max-r   (if (> @(SdfWosConfig.max-domain-r cfg) (* 4.0 eps)) @(SdfWosConfig.max-domain-r cfg) 100.0)
+          inter?  @(SdfWosConfig.solve-interior? cfg)
+          hsrc?   @(SdfWosConfig.has-source? cfg)
+          ms0     (~sdf-fn px0 py0 pz0)
+          d-raw0  @(MatSDF.d &ms0)
+          d-dom0  (if inter? (- 0.0 d-raw0) d-raw0)
+          mat0    (Int.clamp 0 255 (Float.round @(MatSDF.mat &ms0)))]
+      ;; If `pt` is already on or outside `Omega`, project directly onto `dOmega`!
+      (if (<= d-dom0 eps)
+        (let [bp (project-to-boundary sdf-fn px0 py0 pz0 d-raw0 eps)
+              bv (~bc-fn @(Vector3.x &bp) @(Vector3.y &bp) @(Vector3.z &bp) mat0)]
+          (SdfWosResult.init bv (Vector3.init 0.0 0.0 0.0) 0.0 0.0 1))
+        (let [r0       (if (< max-r d-dom0) max-r d-dom0)
+              z0       (* kappa r0)
+              ws0      (csdf-wsurf-c z0)
+              gsc0     (csdf-grad-sc-c r0 z0)
+              n-pairs  (let [nw @(SdfWosConfig.num-walks cfg)]
+                         (if (< nw 2) 1 (/ (+ nw 1) 2)))
+              n-walks  (* n-pairs 2)
+              rng      (csdf-rng-init-c seed)
+              rot-phi  (* 6.283185307179586 (csdf-rand01-c (csdf-rng-ptr-c &rng)))
+              jit-z    (csdf-rand01-c (csdf-rng-ptr-c &rng))
+              wdir     [0.0 0.0 0.0]
+              vdir     [0.0 0.0 0.0]
+              dir-tmp  [0.0 0.0 0.0]
+              cnts     [0 0]
+              mean-u   0.0
+              m2-u     0.0
+              grad-acc (Vector3.init 0.0 0.0 0.0)]
+          (do
+            (for [k 0 n-pairs]
+              (do
+                (csdf-fib-dir-c k n-pairs rot-phi jit-z (cblas-dbl-arr-ptr &wdir))
+                (let [wx  @(Array.unsafe-nth &wdir 0)
+                      wy  @(Array.unsafe-nth &wdir 1)
+                      wz  @(Array.unsafe-nth &wdir 2)
+                      u-p (run-continuation-walk
+                            sdf-fn bc-fn src-fn
+                            (+ px0 (* r0 wx)) (+ py0 (* r0 wy)) (+ pz0 (* r0 wz))
+                            px0 py0 pz0
+                            eps (- msteps 1) kappa max-r inter? hsrc?
+                            (csdf-rng-ptr-c &rng) &dir-tmp &cnts)
+                      u-m (run-continuation-walk
+                            sdf-fn bc-fn src-fn
+                            (- px0 (* r0 wx)) (- py0 (* r0 wy)) (- pz0 (* r0 wz))
+                            px0 py0 pz0
+                            eps (- msteps 1) kappa max-r inter? hsrc?
+                            (csdf-rng-ptr-c &rng) &dir-tmp &cnts)
+                      u-surf (* ws0 (* 0.5 (+ u-p u-m)))
+                      g-surf (* gsc0 (* 0.5 (- u-p u-m)))
+                      u-vol  0.0
+                      gvx    0.0 gvy 0.0 gvz 0.0]
+                  (do
+                    (when hsrc?
+                      (let [sv  (csdf-beta22-c (csdf-rng-ptr-c &rng))
+                            wv0 (csdf-wvol-c r0 z0 sv)
+                            rv  (* r0 sv)
+                            sg  (csdf-rand01-c (csdf-rng-ptr-c &rng))
+                            gvc (csdf-grad-vc-c r0 z0 sg)
+                            rg  (* r0 sg)]
+                        (do
+                          (csdf-sphere-dir-c (csdf-rng-ptr-c &rng) (cblas-dbl-arr-ptr &vdir))
+                          (let [vx @(Array.unsafe-nth &vdir 0)
+                                vy @(Array.unsafe-nth &vdir 1)
+                                vz @(Array.unsafe-nth &vdir 2)
+                                fp (~src-fn (+ px0 (* rv vx)) (+ py0 (* rv vy)) (+ pz0 (* rv vz)))
+                                fm (~src-fn (- px0 (* rv vx)) (- py0 (* rv vy)) (- pz0 (* rv vz)))
+                                gp (~src-fn (+ px0 (* rg vx)) (+ py0 (* rg vy)) (+ pz0 (* rg vz)))
+                                gm (~src-fn (- px0 (* rg vx)) (- py0 (* rg vy)) (- pz0 (* rg vz)))
+                                gd (* gvc (* 0.5 (- gp gm)))]
+                            (do
+                              (set! u-vol (* wv0 (* 0.5 (+ fp fm))))
+                              (set! gvx (* gd vx))
+                              (set! gvy (* gd vy))
+                              (set! gvz (* gd vz)))))))
+                    (let [pair-u  (+ u-surf u-vol)
+                          fk1     (Double.from-int (+ k 1))
+                          du1     (- pair-u mean-u)
+                          n-mean  (+ mean-u (/ du1 fk1))
+                          du2     (- pair-u n-mean)
+                          g-pair  (Vector3.init (+ (* g-surf wx) gvx)
+                                                (+ (* g-surf wy) gvy)
+                                                (+ (* g-surf wz) gvz))]
+                      (do
+                        (set! mean-u n-mean)
+                        (set! m2-u   (+ m2-u (* du1 du2)))
+                        (set! grad-acc (Vector3.add &grad-acc &g-pair))))))))
+            (let [fpairs  (Double.from-int n-pairs)
+                  fwalks  (Double.from-int n-walks)
+                  std-err (if (> n-pairs 1)
+                            (Double.sqrt (/ m2-u (* fpairs (- fpairs 1.0))))
+                            0.0)
+                  m-st    (+ 1.0 (/ (Double.from-int @(Array.unsafe-nth &cnts 0)) fwalks))]
+              (SdfWosResult.init
+                mean-u
+                (Vector3.mul &grad-acc (/ 1.0 fpairs))
+                std-err
+                m-st
+                @(Array.unsafe-nth &cnts 1))))))))
+
+  ;; Solve `(-nabla^2 + sigma) u = f` directly on a destructible/stamped `(BaseSDF (+) SparseDeltaBlas)` world!
+  (defn solve-hybrid-point [cfg delta ring-pool base-sdf-fn bc-fn src-fn pt seed]
+    (let [hybrid-fn (fn [x y z] (SdfDeltaBlas.eval-xyz delta ring-pool base-sdf-fn x y z))]
+      (solve-point cfg &hybrid-fn bc-fn src-fn pt seed)))
+
+  ;; Batch-solve across `(Array (Vector3 Double))` probe points into `out-results`
+  (defn solve-points! [cfg sdf-fn bc-fn src-fn pts base-seed out-results]
+    (let [n (Array.length pts)]
+      (do
+        (while (> (Array.length out-results) 0)
+          (ignore (Array.pop-back! out-results)))
+        (for [i 0 n]
+          (let [s (+ base-seed (* (Long.from-int (+ i 1)) 2654435761l))]
+            (Array.push-back! out-results
+              (solve-point cfg sdf-fn bc-fn src-fn (Array.unsafe-nth pts i) s))))
+        n)))
+)

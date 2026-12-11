@@ -1,6 +1,10 @@
 ;; =============================================================================
 ;; carp-sdf-blas / carp-sdf-blas.carp
-;; Top-Down Lipschitz SDF -> `BLAS` (`TreeBlas64` & `PyramidBlas64`) Baker & Brushes
+;; Top-Down Lipschitz SDF -> `BLAS` Baker, `BaseSDF (+) SparseDeltaBlas` Hybrid
+;; Destructible CSG Volume, & Gridless Walk-on-Spheres (`WoS`) PDE Solver + WGSL
 ;; =============================================================================
 
 (load "sdf_baker.carp")
+(load "sdf_delta.carp")
+(load "sdf_wos.carp")
+(load "sdf_wos_wgsl.carp")

@@ -1,0 +1,333 @@
+;; =============================================================================
+;; carp-sdf-blas / sdf_delta.carp
+;; Procedural `BaseSDF (+) SparseDeltaBlas` Hybrid Destructible & Additive Volume
+;;
+;; Combines an infinite / procedural / fractal `BaseSDF` (`0` bytes of RAM!) with
+;; a sparse `1-u32` `PyramidBlas64` narrow-band CSG overlay (`SdfDeltaBlas`):
+;;   - `0u` in `PyramidBlas64` = untouched `BaseSDF` (`0` `RingPool` slots used!)
+;;   - `30-bit` Dual-Channel `(mat8 | carve_q11 << 8 | add_q11 << 19)` cell codec
+;;     supports arbitrary sequences of carves AND material stamps (`Carve -> Stamp -> Re-Carve`!)
+;;   - Deep uniform carved caverns and deep stamped structures fold losslessly into
+;;     `PyramidBlas64` `CBLAS_FOLD_BIT` directory entries (`0` `RingPool` slots!)
+;;   - Smooth trilinear narrow-band interpolation + `O(1)` zero-overshoot Lipschitz
+;;     stamp-AABB clamping so Sphere-Tracing & Walk-on-Spheres (`SdfWos`) work natively!
+;; =============================================================================
+
+(use Double)
+(use Vector3)
+
+(deftemplate csdf-merge-delta-c (Fn [Uint32 Double Int Int] Uint32)
+  "uint32_t $NAME(uint32_t prev, double db, int mat, int ic)"
+  "$DECL { return csdf_merge_delta_brush(prev, db, mat, ic); }")
+
+(deftemplate csdf-eval-overlay-c (Fn [(Ptr Uint32) (Ptr Uint32) (Ptr Uint32) Int
+                                      Double Double Double Double Int (Ptr Double)
+                                      Double Double Double Double Double (Ptr Double)] Int)
+  "int $NAME(uint32_t* dir, uint32_t* hdr, uint32_t* pw, int bd,
+             double ox, double oy, double oz, double vs, int hs, double* sb,
+             double px, double py, double pz, double db, double mb, double* out_dm)"
+  "$DECL { return csdf_eval_delta_overlay(dir, hdr, pw, bd, ox, oy, oz, vs, hs, sb, px, py, pz, db, mb, out_dm); }")
+
+(deftype SdfTraceHit [
+  hit    Bool
+  t      Double
+  pos    (Vector3 Double)
+  normal (Vector3 Double)
+  mat    Int
+  steps  Int
+])
+
+(defmodule SdfTraceHit
+  (defn miss [ray-origin ray-dir t-max steps]
+    (SdfTraceHit.init
+      false
+      t-max
+      (Vector3.add ray-origin &(Vector3.mul ray-dir t-max))
+      (Vector3.init 0.0 1.0 0.0)
+      0
+      steps))
+)
+
+(deftype SdfDeltaBlas [
+  blas         PyramidBlas64
+  origin       (Vector3 Double) ;; World-space center of the sparse delta volume
+  voxel-size   Double           ;; World size of 1 delta cell (`half-ext = 0.5 * dim * voxel-size`)
+  has-stamps   Bool             ;; True once any additive stamp has been applied
+  stamp-bounds (Array Double)   ;; 6 doubles: `[min_x, min_y, min_z, max_x, max_y, max_z]`
+])
+
+(defmodule SdfDeltaBlas
+  (defn- u32-z [] (Uint32.from-long 0l))
+
+  ;; Create an untouched `BaseSDF (+) SparseDeltaBlas` overlay (`0` active `RingPool` bricks!)
+  ;; Note: `ring-pool` must have `slot-words == 64` (`1` `u32` per voxel in `4x4x4` brick).
+  (defn new [ring-pool requested-dim origin voxel-size]
+    (let [vs (if (> voxel-size 0.000000001) voxel-size 0.05)
+          pb (PyramidBlas64.new ring-pool requested-dim 1)
+          sb [1000000000.0 1000000000.0 1000000000.0 -1000000000.0 -1000000000.0 -1000000000.0]]
+      (SdfDeltaBlas.init pb @origin vs false sb)))
+
+  (defn clear! [delta ring-pool]
+    (let [sb (SdfDeltaBlas.stamp-bounds delta)]
+      (do
+        (PyramidBlas64.clear! (SdfDeltaBlas.blas delta) ring-pool)
+        (SdfDeltaBlas.set-has-stamps! delta false)
+        (for [k 0 3]
+          (do
+            (Array.aset! sb k       1000000000.0)
+            (Array.aset! sb (+ k 3) -1000000000.0))))))
+
+  (defn half-extent [delta]
+    (* 0.5 (* (Double.from-int @(PyramidBlas64.dim (SdfDeltaBlas.blas delta)))
+              @(SdfDeltaBlas.voxel-size delta))))
+
+  ;; Count non-empty directory entries (folded + unfolded) in the sparse delta pyramid
+  (defn active-brick-count [delta]
+    (let [dir (PyramidBlas64.dir (SdfDeltaBlas.blas delta))
+          n   (Array.length dir)
+          z   (u32-z)
+          cnt 0]
+      (do
+        (for [i 0 n]
+          (when (not (Uint32.= @(Array.unsafe-nth dir i) z))
+            (set! cnt (+ cnt 1))))
+        cnt)))
+
+  ;; Count `FOLD_BIT` compressed `4x4x4` delta bricks (`0` `RingPool` slots each!)
+  (defn folded-brick-count [delta]
+    (let [dir (PyramidBlas64.dir (SdfDeltaBlas.blas delta))
+          n   (Array.length dir)
+          cnt 0]
+      (do
+        (for [i 0 n]
+          (when (cblas-fold? @(Array.unsafe-nth dir i))
+            (set! cnt (+ cnt 1))))
+        cnt)))
+
+  (defn- clear-delta-voxel! [blas ring-pool vx vy vz]
+    (let [bx   (/ vx 4) by (/ vy 4) bz (/ vz 4)
+          bi   (PyramidBlas64.brick-index blas bx by bz)
+          slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+          z    (u32-z)]
+      (when (not (Uint32.= slot z))
+        (let [pid (PyramidBlas64.ensure-unfolded-brick! blas ring-pool bx by bz true)]
+          (when (> pid 0)
+            (let [bit (PyramidBlas64.local-bit vx vy vz)
+                  hb  (* pid 8)
+                  hdr (PyramidBlas64.headers blas)
+                  olo @(Array.unsafe-nth hdr (+ hb 0))
+                  ohi @(Array.unsafe-nth hdr (+ hb 1))
+                  slo @(Array.unsafe-nth hdr (+ hb 2))
+                  shi @(Array.unsafe-nth hdr (+ hb 3))
+                  alo @(Array.unsafe-nth hdr (+ hb 4))
+                  ahi @(Array.unsafe-nth hdr (+ hb 5))]
+              (do
+                (RingPool.write-word! ring-pool pid bit z)
+                (Array.aset! hdr (+ hb 0) (cblas-clr-lo olo bit))
+                (Array.aset! hdr (+ hb 1) (cblas-clr-hi ohi bit))
+                (Array.aset! hdr (+ hb 2) (cblas-clr-lo slo bit))
+                (Array.aset! hdr (+ hb 3) (cblas-clr-hi shi bit))
+                (Array.aset! hdr (+ hb 4) (cblas-clr-lo alo bit))
+                (Array.aset! hdr (+ hb 5) (cblas-clr-hi ahi bit)))))))))
+
+  (defn- expand-stamp-bounds! [delta bmin bmax]
+    (let [sb (SdfDeltaBlas.stamp-bounds delta)]
+      (do
+        (SdfDeltaBlas.set-has-stamps! delta true)
+        (when (< @(Vector3.x bmin) @(Array.unsafe-nth sb 0)) (Array.aset! sb 0 @(Vector3.x bmin)))
+        (when (< @(Vector3.y bmin) @(Array.unsafe-nth sb 1)) (Array.aset! sb 1 @(Vector3.y bmin)))
+        (when (< @(Vector3.z bmin) @(Array.unsafe-nth sb 2)) (Array.aset! sb 2 @(Vector3.z bmin)))
+        (when (> @(Vector3.x bmax) @(Array.unsafe-nth sb 3)) (Array.aset! sb 3 @(Vector3.x bmax)))
+        (when (> @(Vector3.y bmax) @(Array.unsafe-nth sb 4)) (Array.aset! sb 4 @(Vector3.y bmax)))
+        (when (> @(Vector3.z bmax) @(Array.unsafe-nth sb 5)) (Array.aset! sb 5 @(Vector3.z bmax))))))
+
+  ;; Apply ANY arbitrary world-space `(Fn [Double Double Double] Double)` SDF brush (`brush-sdf`)
+  ;; restricted to world AABB `[brush-min .. brush-max]` (`carve? == true` subtracts, `false` stamps `mat-id`)!
+  ;; Automatically prunes outside narrow-band bricks and folds uniform deep interior `4x4x4` bricks into `FOLD_BIT`!
+  (defn apply-brush-sdf! [delta ring-pool brush-sdf brush-min brush-max mat-id carve?]
+    (let [blas   (SdfDeltaBlas.blas delta)
+          bd     @(PyramidBlas64.bdim blas)
+          dm     @(PyramidBlas64.dim blas)
+          vs     @(SdfDeltaBlas.voxel-size delta)
+          inv-vs (/ 1.0 vs)
+          hext   (* 0.5 (* (Double.from-int dm) vs))
+          orig   (SdfDeltaBlas.origin delta)
+          ox0    (- @(Vector3.x orig) hext)
+          oy0    (- @(Vector3.y orig) hext)
+          oz0    (- @(Vector3.z orig) hext)
+          pad    (* 4.25 vs)
+          min-vx (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (- @(Vector3.x brush-min) pad) ox0) inv-vs))))
+          max-vx (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (+ @(Vector3.x brush-max) pad) ox0) inv-vs))))
+          min-vy (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (- @(Vector3.y brush-min) pad) oy0) inv-vs))))
+          max-vy (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (+ @(Vector3.y brush-max) pad) oy0) inv-vs))))
+          min-vz (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (- @(Vector3.z brush-min) pad) oz0) inv-vs))))
+          max-vz (Int.clamp 0 (- dm 1) (Double.to-int (Double.floor (* (- (+ @(Vector3.z brush-max) pad) oz0) inv-vs))))
+          min-bx (Int.clamp 0 (- bd 1) (/ min-vx 4))
+          max-bx (Int.clamp 0 (- bd 1) (/ max-vx 4))
+          min-by (Int.clamp 0 (- bd 1) (/ min-vy 4))
+          max-by (Int.clamp 0 (- bd 1) (/ max-vy 4))
+          min-bz (Int.clamp 0 (- bd 1) (/ min-vz 4))
+          max-bz (Int.clamp 0 (- bd 1) (/ max-vz 4))
+          r-brk  (* 3.6 vs)
+          ic     (if carve? 1 0)
+          mc     (Int.clamp 1 255 mat-id)
+          z      (u32-z)
+          edited 0]
+      (do
+        (when (not carve?)
+          (expand-stamp-bounds! delta brush-min brush-max))
+        (for [bz min-bz (+ max-bz 1)]
+          (for [by min-by (+ max-by 1)]
+            (for [bx min-bx (+ max-bx 1)]
+              (let [cxb (+ ox0 (* (+ (Double.from-int (* bx 4)) 2.0) vs))
+                    cyb (+ oy0 (* (+ (Double.from-int (* by 4)) 2.0) vs))
+                    czb (+ oz0 (* (+ (Double.from-int (* bz 4)) 2.0) vs))
+                    db  (~brush-sdf cxb cyb czb)]
+                ;; Lipschitz brick skip: if brush is well outside `4.0 * vs` narrow band + brick radius, skip!
+                (when (<= db (+ (* 4.0 vs) r-brk))
+                  (let [bi      (PyramidBlas64.brick-index blas bx by bz)
+                        slot    @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+                        touched false]
+                    (do
+                      ;; Fast `O(1)` deep-brick `FOLD_BIT` path when brick was untouched (`slot == 0`) & deep inside brush!
+                      (if (and (Uint32.= slot z) (< db (- 0.0 (+ (* 4.0 vs) r-brk))))
+                        (let [fw (csdf-merge-delta-c z -4.0 mc ic)]
+                          (do
+                            (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz fw)
+                            (set! edited (+ edited 64))))
+                        (do
+                          (for [lz 0 4]
+                            (for [ly 0 4]
+                              (for [lx 0 4]
+                                (let [vx (+ (* bx 4) lx)
+                                      vy (+ (* by 4) ly)
+                                      vz (+ (* bz 4) lz)
+                                      px (+ ox0 (* (+ (Double.from-int vx) 0.5) vs))
+                                      py (+ oy0 (* (+ (Double.from-int vy) 0.5) vs))
+                                      pz (+ oz0 (* (+ (Double.from-int vz) 0.5) vs))
+                                      dv (* (~brush-sdf px py pz) inv-vs)]
+                                  (when (< dv 4.0)
+                                    (let [prev (PyramidBlas64.get-u32 blas ring-pool vx vy vz)
+                                          nw   (csdf-merge-delta-c prev dv mc ic)]
+                                      (when (not (Uint32.= prev nw))
+                                        (do
+                                          (set! touched true)
+                                          (set! edited (+ edited 1))
+                                          (if (Uint32.= nw z)
+                                            (clear-delta-voxel! blas ring-pool vx vy vz)
+                                            (PyramidBlas64.set-u32! blas ring-pool vx vy vz nw true false))))))))))
+                          (when touched
+                            (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))))))
+        edited)))
+
+  ;; Convenience Sphere & Box Carve / Stamp Brushes!
+  (defn carve-sphere! [delta ring-pool center radius]
+    (let [cx   @(Vector3.x center) cy @(Vector3.y center) cz @(Vector3.z center)
+          r    (if (> radius 0.0) radius 0.01)
+          bmin (Vector3.sub center &(Vector3.init r r r))
+          bmax (Vector3.add center &(Vector3.init r r r))
+          f    (fn [x y z] (CSG.sd-sphere (- x cx) (- y cy) (- z cz) r))]
+      (apply-brush-sdf! delta ring-pool &f &bmin &bmax 1 true)))
+
+  (defn stamp-sphere! [delta ring-pool center radius mat-id]
+    (let [cx   @(Vector3.x center) cy @(Vector3.y center) cz @(Vector3.z center)
+          r    (if (> radius 0.0) radius 0.01)
+          bmin (Vector3.sub center &(Vector3.init r r r))
+          bmax (Vector3.add center &(Vector3.init r r r))
+          f    (fn [x y z] (CSG.sd-sphere (- x cx) (- y cy) (- z cz) r))]
+      (apply-brush-sdf! delta ring-pool &f &bmin &bmax mat-id false)))
+
+  (defn carve-box! [delta ring-pool center half-size]
+    (let [cx   @(Vector3.x center) cy @(Vector3.y center) cz @(Vector3.z center)
+          hx   @(Vector3.x half-size) hy @(Vector3.y half-size) hz @(Vector3.z half-size)
+          bmin (Vector3.sub center half-size)
+          bmax (Vector3.add center half-size)
+          f    (fn [x y z] (CSG.sd-box (- x cx) (- y cy) (- z cz) hx hy hz))]
+      (apply-brush-sdf! delta ring-pool &f &bmin &bmax 1 true)))
+
+  (defn stamp-box! [delta ring-pool center half-size mat-id]
+    (let [cx   @(Vector3.x center) cy @(Vector3.y center) cz @(Vector3.z center)
+          hx   @(Vector3.x half-size) hy @(Vector3.y half-size) hz @(Vector3.z half-size)
+          bmin (Vector3.sub center half-size)
+          bmax (Vector3.add center half-size)
+          f    (fn [x y z] (CSG.sd-box (- x cx) (- y cy) (- z cz) hx hy hz))]
+      (apply-brush-sdf! delta ring-pool &f &bmin &bmax mat-id false)))
+
+  ;; Evaluate composed `(BaseSDF (+) SparseDeltaBlas)` at `(px, py, pz)` -> `MatSDF`!
+  (defn eval-xyz [delta ring-pool base-sdf-fn px py pz]
+    (let [base-ms (~base-sdf-fn px py pz)
+          db      @(MatSDF.d &base-ms)
+          mb      (Double.from-float @(MatSDF.mat &base-ms))
+          blas    (SdfDeltaBlas.blas delta)
+          orig    (SdfDeltaBlas.origin delta)
+          out-dm  [db mb]]
+      (do
+        (ignore (csdf-eval-overlay-c
+                  (cslab-arr-ptr (PyramidBlas64.dir blas))
+                  (cslab-arr-ptr (PyramidBlas64.headers blas))
+                  (cslab-arr-ptr (RingPool.words ring-pool))
+                  @(PyramidBlas64.bdim blas)
+                  @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
+                  @(SdfDeltaBlas.voxel-size delta)
+                  (if @(SdfDeltaBlas.has-stamps delta) 1 0)
+                  (cblas-dbl-arr-ptr (SdfDeltaBlas.stamp-bounds delta))
+                  px py pz
+                  db mb
+                  (cblas-dbl-arr-ptr &out-dm)))
+        (MatSDF.init @(Array.unsafe-nth &out-dm 0)
+                     (Double.to-float @(Array.unsafe-nth &out-dm 1))))))
+
+  (defn eval [delta ring-pool base-sdf-fn pt]
+    (eval-xyz delta ring-pool base-sdf-fn @(Vector3.x pt) @(Vector3.y pt) @(Vector3.z pt)))
+
+  ;; 4-Tap Tetrahedral Surface Normal `grad(BaseSDF (+) SparseDeltaBlas)`
+  (defn eval-normal [delta ring-pool base-sdf-fn pt eps]
+    (let [h   (if (> eps 0.0000001) eps (* 0.35 @(SdfDeltaBlas.voxel-size delta)))
+          px  @(Vector3.x pt) py @(Vector3.y pt) pz @(Vector3.z pt)
+          d0  @(MatSDF.d &(eval-xyz delta ring-pool base-sdf-fn (+ px h) (- py h) (- pz h)))
+          d1  @(MatSDF.d &(eval-xyz delta ring-pool base-sdf-fn (- px h) (- py h) (+ pz h)))
+          d2  @(MatSDF.d &(eval-xyz delta ring-pool base-sdf-fn (- px h) (+ py h) (- pz h)))
+          d3  @(MatSDF.d &(eval-xyz delta ring-pool base-sdf-fn (+ px h) (+ py h) (+ pz h)))
+          gx  (+ (- d0 d1) (- d3 d2))
+          gy  (+ (- (- d3 d0) d1) d2)
+          gz  (+ (- (- d3 d0) d2) d1)
+          raw (Vector3.init gx gy gz)
+          m   (Vector3.mag &raw)]
+      (if (> m 0.000000000001)
+        (Vector3.mul &raw (/ 1.0 m))
+        (Vector3.init 0.0 1.0 0.0))))
+
+  ;; Zero-Overshoot Hybrid `BaseSDF (+) SparseDeltaBlas` Sphere Tracer!
+  (defn sphere-trace [delta ring-pool base-sdf-fn ray-origin ray-dir t-max hit-eps max-steps]
+    (let [rd     (Vector3.normalize ray-dir)
+          eps    (if (> hit-eps 0.00000001) hit-eps 0.0005)
+          msteps (if (> max-steps 1) max-steps 128)
+          t      0.0
+          hit?   false
+          hmat   0
+          steps  0]
+      (do
+        (while (and (not hit?) (and (< steps msteps) (<= t t-max)))
+          (let [p  (Vector3.add ray-origin &(Vector3.mul &rd t))
+                ms (eval delta ring-pool base-sdf-fn &p)
+                d  @(MatSDF.d &ms)]
+            (do
+              (set! steps (+ steps 1))
+              (if (<= d eps)
+                (do
+                  (set! hit? true)
+                  (set! hmat (Int.clamp 0 255 (Float.round @(MatSDF.mat &ms)))))
+                (set! t (+ t (if (> d (* 0.5 eps)) d (* 0.5 eps))))))))
+        (if hit?
+          (let [hp (Vector3.add ray-origin &(Vector3.mul &rd t))
+                hn (eval-normal delta ring-pool base-sdf-fn &hp (* 2.0 eps))]
+            (SdfTraceHit.init true t hp hn hmat steps))
+          (SdfTraceHit.miss ray-origin &rd t-max steps)))))
+
+  ;; Bake the composed `(BaseSDF (+) SparseDeltaBlas)` around `delta.origin` into an `FvmMatter` `PyramidBlas64`
+  (defn bake-fvm-pyramid! [delta delta-pool base-sdf-fn out-fvm-blas out-fvm-pool is-liquid-mat? lipschitz-safety]
+    (let [orig (SdfDeltaBlas.origin delta)
+          ox   @(Vector3.x orig) oy @(Vector3.y orig) oz @(Vector3.z orig)
+          f    (fn [x y z] (eval-xyz delta delta-pool base-sdf-fn (+ x ox) (+ y oy) (+ z oz)))]
+      (SdfBaker.bake-fvm-pyramid! out-fvm-blas out-fvm-pool &f @(SdfDeltaBlas.voxel-size delta) is-liquid-mat? lipschitz-safety)))
+)
