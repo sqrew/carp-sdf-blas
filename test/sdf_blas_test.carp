@@ -2,7 +2,7 @@
 ;; carp-sdf-blas / test/sdf_blas_test.carp
 ;; `--log-memory` + Radeon RX 580 WGSL Verification Suite for:
 ;;   1. Sign-Preserving `SdfCodec` & `1024^3` Lipschitz `TreeBlas64` Baking
-;;   2. `64^3` `carp-fvm` `PyramidBlas64` Cut-Cell Baking + Zero-Drift Fluid Drain
+;;   2. `64^3` `BlasMatter` `PyramidBlas64` Cut-Cell Baking + Live Sphere Carve/Stamp & Fold Invariants
 ;;   3. `BaseSDF (+) SparseDeltaBlas` (`SdfDeltaBlas`): `0`-Slot Untouched Space,
 ;;      `FOLD_BIT` Cavern Compression, `Carve -> Stamp -> Re-Carve` CSG Commutativity,
 ;;      and Zero-Overshoot Far-Field Lipschitz Sphere Tracing
@@ -47,6 +47,10 @@
       (MatSDF.init rock 1.0f))))
 
 (defn is-water? [m] (= m 2))
+
+;; Solid sphere `r <= 0.78` in `[-1..+1]^3` (`mat = 3`) for `bake-sdf-pyramid!`
+(defn bake-ball-sdf [x y z]
+  (MatSDF.init (CSG.sd-sphere x y z 0.78) 3.0f))
 
 ;; Procedural infinite bedrock planet (`mat 1`, radius `1.2 m`)
 (defn bedrock-base-sdf [x y z]
@@ -135,39 +139,34 @@
           (set! state (Test.assert-equal &state 0 @(SlabPool.live-slots &npool)
                         "1024^3 TreeBlas64 frees 100% of node slots"))))
 
-      ;; 3. Top-Down `64^3` `carp-fvm` `PyramidBlas64` Bake + Live Sphere Carve + FVM Step (`Δ = 0`!)
+      ;; 3. Top-Down `64^3` `BlasMatter` `PyramidBlas64` Bake + Live Sphere Carve/Stamp & Fold Accounting!
       (let [mpool (RingPool.new 256 1024)
             mblas (PyramidBlas64.new &mpool 64 4)
-            stats (SdfBaker.bake-fvm-pyramid! &mblas &mpool &grotto-sdf 0.05 &is-water? 1.05)]
+            stats (SdfBaker.bake-matter-pyramid! &mblas &mpool &grotto-sdf 0.05 &is-water? 1.05)]
         (do
           (set! state (Test.assert-true &state (> @(SdfBakeStats.folded-solid &stats) 50)
-                        "FVM pyramid baker folds deep rock & deep lake bricks into FOLD_BIT"))
+                        "BlasMatter pyramid baker folds deep rock & deep lake bricks into FOLD_BIT"))
           (set! state (Test.assert-true &state (< @(SdfBakeStats.sdf-evals &stats) 120000)
-                        "FVM pyramid baker prunes majority of 262,144 voxels"))
+                        "BlasMatter pyramid baker prunes majority of 262,144 voxels"))
 
-          (let [c-lake (FvmMatter.get-cell &mblas &mpool 32 26 32)]
-            (set! state (Test.assert-equal &state 2 @(FvmCell.liq-mat &c-lake)
+          (let [c-lake (BlasMatter.get-cell &mblas &mpool 32 26 32)]
+            (set! state (Test.assert-equal &state 2 @(BlasCell.liq-mat &c-lake)
                           "Underground cave lower half baked directly as liquid Water (mat 2)")))
 
-          (let [carved (SdfBaker.edit-sphere-fvm! &mblas &mpool 32.0 14.0 32.0 5.0 0 false true)
-                q-post (FvmMatter.total-quanta &mblas &mpool)
-                tlas   (TlasIndex.new 0.05)
-                mtbl   (FvmMaterialTable.new 16)
-                rtbl   (FvmReactionTable.new)
-                im     (TlasIndex.add! &tlas &(Vector3.init 0.0 0.0 0.0) &(Quaternion.identity) 0.05 64 0 TLAS_LAYER_MATTER 1)
-                grav   (Vector3.init 0.0 -1.0 0.0)]
+          (let [q-pre   (BlasMatter.total-quanta &mblas &mpool)
+                carved  (SdfBaker.edit-sphere-matter! &mblas &mpool 32.0 14.0 32.0 5.0 0 false true)
+                q-carve (BlasMatter.total-quanta &mblas &mpool)
+                stamped (SdfBaker.edit-sphere-matter! &mblas &mpool 32.0 38.0 32.0 3.0 3 false false)
+                q-stamp (BlasMatter.total-quanta &mblas &mpool)]
             (do
-              (FvmMaterialTable.register-alchemy-defaults! &mtbl)
-              (set! state (Test.assert-true &state (> carved 50)
-                            "edit-sphere-fvm! carves tunnel through folded rock floor"))
-              (for [s 0 4]
-                (FvmSolver.step-coupled-matter! &tlas im &mblas &mpool false -1 &mblas &mpool 2930 &mtbl &rtbl &grav))
-              (set! state (Test.assert-equal &state q-post (FvmMatter.total-quanta &mblas &mpool)
-                            "Baked + carved FVM grotto drains water with exact 0-quanta mass drift"))))
+              (set! state (Test.assert-true &state (and (> carved 50) (< q-carve q-pre))
+                            "edit-sphere-matter! carves tunnel through folded rock floor and reduces quanta"))
+              (set! state (Test.assert-true &state (and (> stamped 20) (> q-stamp q-carve))
+                            "edit-sphere-matter! stamps solid crystal sphere in cavern roof and increases quanta"))))
 
           (PyramidBlas64.clear! &mblas &mpool)
           (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
-                        "Baked FVM PyramidBlas64 frees all RingPool bricks"))))
+                        "Baked BlasMatter PyramidBlas64 frees all RingPool bricks"))))
 
       ;; 4. `BaseSDF (+) SparseDeltaBlas` (`SdfDeltaBlas`) Hybrid CSG + `WoS` Cavern Thermal PDE!
       (let [dpool (RingPool.new 64 2048)
@@ -318,6 +317,33 @@
                   (WGPU.free-context ctx)
                   (set! state (Test.assert-true &state true
                                 "SdfWosWGSL BaseSDF (+) SparseDeltaBlas + Walk-on-Spheres compiled on Radeon RX 580"))))))
+
+      ;; 7. `SdfBaker.bake-sdf-pyramid!`, `sculpt-sphere-sdf!`, & `carve-swept-quad-sdf!` (1-word `sdf_q8 + FOLD_BIT`!)
+      (let [rpool (RingPool.new 64 512)
+            pblas (PyramidBlas64.new &rpool 32 1)
+            bstats (SdfBaker.bake-sdf-pyramid! &pblas &rpool &bake-ball-sdf)
+            box6   [0 0 0 0 0 0]
+            dslots (the (Array Int) [])
+            tmlut  (Array.replicate 256 &1800.0f)]
+        (do
+          (set! state (Test.assert-true &state (> @(SdfBakeStats.folded-solid &bstats) 8)
+                        "bake-sdf-pyramid! folds deep interior sphere bricks into FOLD_BIT"))
+          (let [ncrv (SdfBaker.sculpt-sphere-sdf! &pblas &rpool 16.0 16.0 4.0 3.2 true 1 &box6)
+                nstp (SdfBaker.sculpt-sphere-sdf! &pblas &rpool 16.0 16.0 28.0 2.8 false 7 &box6)
+                nlas (SdfBaker.carve-swept-quad-sdf!
+                       &pblas &rpool
+                       &(Vector3.init 2.0 16.0 16.0) &(Vector3.init 30.0 16.0 16.0)
+                       &(Vector3.init 2.0 18.0 16.0) &(Vector3.init 30.0 18.0 16.0)
+                       1.1 2150.0 &tmlut &dslots)
+                w-kerf (PyramidBlas64.get-u32 &pblas &rpool 16 14 16)]
+            (do
+              (set! state (Test.assert-true &state (and (> ncrv 10) (> nstp 10))
+                            "sculpt-sphere-sdf! smoothly carves and clay-stamps narrow-band sdf_q8 voxels"))
+              (set! state (Test.assert-true &state (and (> nlas 20) (> (Array.length &dslots) 0))
+                            "carve-swept-quad-sdf! slices 3D planar kerf and reports dirty RingPool slots"))
+              (set! state (Test.assert-true &state (> (BlasVoxel.temp-k w-kerf) 1100.0)
+                            "carve-swept-quad-sdf! scorches incandescent temp_q7 slag rim along kerf"))))
+          (PyramidBlas64.clear! &pblas &rpool)))
 
       (Test.print-test-results &state)
       (if (> @(Test.State.failed &state) 0) 1 0))))

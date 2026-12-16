@@ -157,7 +157,7 @@
                           wv  (csdf-wvol-c r-ball z-arg sv)
                           rv  (* r-ball sv)]
                       (do
-                        (csdf-sphere-dir-c rng-ptr (cblas-dbl-arr-ptr dir3))
+                        (csdf-sphere-dir-c rng-ptr (cinterop-f64-arr-ptr dir3))
                         (let [yx (+ cx (* rv @(Array.unsafe-nth dir3 0)))
                               yy (+ cy (* rv @(Array.unsafe-nth dir3 1)))
                               yz (+ cz (* rv @(Array.unsafe-nth dir3 2)))]
@@ -172,7 +172,7 @@
                     ())
                   (when (not done?)
                     (do
-                      (csdf-sphere-dir-c rng-ptr (cblas-dbl-arr-ptr dir3))
+                      (csdf-sphere-dir-c rng-ptr (cinterop-f64-arr-ptr dir3))
                       (set! cx (+ cx (* r-ball @(Array.unsafe-nth dir3 0))))
                       (set! cy (+ cy (* r-ball @(Array.unsafe-nth dir3 1))))
                       (set! cz (+ cz (* r-ball @(Array.unsafe-nth dir3 2)))))))))))
@@ -228,7 +228,7 @@
           (do
             (for [k 0 n-pairs]
               (do
-                (csdf-fib-dir-c k n-pairs rot-phi jit-z (cblas-dbl-arr-ptr &wdir))
+                (csdf-fib-dir-c k n-pairs rot-phi jit-z (cinterop-f64-arr-ptr &wdir))
                 (let [wx  @(Array.unsafe-nth &wdir 0)
                       wy  @(Array.unsafe-nth &wdir 1)
                       wz  @(Array.unsafe-nth &wdir 2)
@@ -257,7 +257,7 @@
                             gvc (csdf-grad-vc-c r0 z0 sg)
                             rg  (* r0 sg)]
                         (do
-                          (csdf-sphere-dir-c (csdf-rng-ptr-c &rng) (cblas-dbl-arr-ptr &vdir))
+                          (csdf-sphere-dir-c (csdf-rng-ptr-c &rng) (cinterop-f64-arr-ptr &vdir))
                           (let [vx @(Array.unsafe-nth &vdir 0)
                                 vy @(Array.unsafe-nth &vdir 1)
                                 vz @(Array.unsafe-nth &vdir 2)

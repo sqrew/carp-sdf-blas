@@ -263,17 +263,17 @@
           out-dm  [db mb]]
       (do
         (ignore (csdf-eval-overlay-c
-                  (cslab-arr-ptr (PyramidBlas64.dir blas))
-                  (cslab-arr-ptr (PyramidBlas64.headers blas))
-                  (cslab-arr-ptr (RingPool.words ring-pool))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.dir blas))
+                  (cinterop-u32-arr-ptr (PyramidBlas64.headers blas))
+                  (cinterop-u32-arr-ptr (RingPool.words ring-pool))
                   @(PyramidBlas64.bdim blas)
                   @(Vector3.x orig) @(Vector3.y orig) @(Vector3.z orig)
                   @(SdfDeltaBlas.voxel-size delta)
                   (if @(SdfDeltaBlas.has-stamps delta) 1 0)
-                  (cblas-dbl-arr-ptr (SdfDeltaBlas.stamp-bounds delta))
+                  (cinterop-f64-arr-ptr (SdfDeltaBlas.stamp-bounds delta))
                   px py pz
                   db mb
-                  (cblas-dbl-arr-ptr &out-dm)))
+                  (cinterop-f64-arr-ptr &out-dm)))
         (MatSDF.init @(Array.unsafe-nth &out-dm 0)
                      (Double.to-float @(Array.unsafe-nth &out-dm 1))))))
 
@@ -324,10 +324,10 @@
             (SdfTraceHit.init true t hp hn hmat steps))
           (SdfTraceHit.miss ray-origin &rd t-max steps)))))
 
-  ;; Bake the composed `(BaseSDF (+) SparseDeltaBlas)` around `delta.origin` into an `FvmMatter` `PyramidBlas64`
-  (defn bake-fvm-pyramid! [delta delta-pool base-sdf-fn out-fvm-blas out-fvm-pool is-liquid-mat? lipschitz-safety]
+  ;; Bake the composed `(BaseSDF (+) SparseDeltaBlas)` around `delta.origin` into a `BlasMatter` `PyramidBlas64`
+  (defn bake-matter-pyramid! [delta delta-pool base-sdf-fn out-matter-blas out-matter-pool is-liquid-mat? lipschitz-safety]
     (let [orig (SdfDeltaBlas.origin delta)
           ox   @(Vector3.x orig) oy @(Vector3.y orig) oz @(Vector3.z orig)
           f    (fn [x y z] (eval-xyz delta delta-pool base-sdf-fn (+ x ox) (+ y oy) (+ z oz)))]
-      (SdfBaker.bake-fvm-pyramid! out-fvm-blas out-fvm-pool &f @(SdfDeltaBlas.voxel-size delta) is-liquid-mat? lipschitz-safety)))
+      (SdfBaker.bake-matter-pyramid! out-matter-blas out-matter-pool &f @(SdfDeltaBlas.voxel-size delta) is-liquid-mat? lipschitz-safety)))
 )

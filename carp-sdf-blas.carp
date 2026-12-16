@@ -4,7 +4,7 @@
 ;; Destructible CSG Volume, & Gridless Walk-on-Spheres (`WoS`) PDE Solver + WGSL
 ;; =============================================================================
 
-(load "sdf_baker.carp")
-(load "sdf_delta.carp")
-(load "sdf_wos.carp")
-(load "sdf_wos_wgsl.carp")
+(load-once "sdf_baker.carp")
+(load-once "sdf_delta.carp")
+(load-once "sdf_wos.carp")
+(load-once "sdf_wos_wgsl.carp")
